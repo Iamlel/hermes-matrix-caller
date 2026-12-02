@@ -1,0 +1,36 @@
+# Native MatrixRTC overlay: mounts the AGPL-3.0 Synapse broker and scope proxy from ../broker/.
+# Layer on compose.yaml:
+#   docker compose -f compose.yaml -f compose.native.yaml --profile rtc up -d
+# IMPORTANT: After recreating synapse, reload nginx (`docker compose exec proxy nginx -s reload`)
+# so nginx re-resolves the new synapse container IP.
+
+services:
+  synapse:
+    command: [-c, /etc/matrix-caller/homeserver.yaml, -c, /overrides, -c, /run/rtc-native/synapse.json]
+    environment:
+      PYTHONPATH: /etc/matrix-caller
+      MATRIX_CALLER_SERVER_NAME: ${MATRIX_SERVER_NAME:?set MATRIX_SERVER_NAME in .env}
+      MATRIX_CALLER_ORIGIN: https://${MATRIX_SERVER_NAME:?set MATRIX_SERVER_NAME in .env}:${MATRIX_HTTPS_PORT:-8448}
+      MATRIX_CALLER_SFU_URL: wss://${MATRIX_SERVER_NAME:?set MATRIX_SERVER_NAME in .env}:${MATRIX_HTTPS_PORT:-8448}/livekit/sfu
+    volumes:
+      - ../broker/native_broker.py:/etc/matrix-caller/native_broker.py:ro
+      - ../broker/native_rtc.py:/etc/matrix-caller/native_rtc.py:ro
+      - ${RTC_NATIVE_DIR:-./runtime/rtc-native}/room.json:/run/rtc-native/room.json:ro
+      - ${RTC_NATIVE_DIR:-./runtime/rtc-native}/sessions.json:/run/rtc-native/sessions.json:ro
+      - ${RTC_NATIVE_DIR:-./runtime/rtc-native}/synapse.json:/run/rtc-native/synapse.json:ro
+      - ${RTC_SECRETS_DIR:-./runtime/rtc}/keys.yaml:/run/rtc-native-signing/keys.yaml:ro
+
+  proxy:
+    volumes:
+      - ./nginx-native.conf:/etc/nginx/native/active.conf:ro
+      - ./nginx-native-auth.conf:/etc/nginx/native-auth/active.conf:ro
+
+  rtc-api:
+    volumes:
+      - ./rtc-api-native.conf:/etc/nginx/rtc-native/active.conf:ro
+
+  rtc-scope:
+    environment:
+      MATRIX_CALLER_NATIVE_ROOM_FILE: /run/rtc-native/room.json
+    volumes:
+      - ${RTC_NATIVE_DIR:-./runtime/rtc-native}/room.json:/run/rtc-native/room.json:ro

@@ -1,0 +1,133 @@
+name: matrix-caller
+
+services:
+  synapse:
+    image: ghcr.io/element-hq/synapse@sha256:673b4223c81a7634fd07d832b939a58f97081cfdaae7cdd2d1664cdcf7611b62
+    entrypoint: [python, -m, synapse.app.homeserver]
+    command: [-c, /etc/matrix-caller/homeserver.yaml, -c, /overrides]
+    environment:
+      PYTHONUNBUFFERED: '1'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    volumes:
+      - ./homeserver.yaml:/etc/matrix-caller/homeserver.yaml:ro
+      - ./synapse-logging.yaml:/etc/matrix-caller/logging.yaml:ro
+      - ${SYNAPSE_DATA_DIR:-./runtime/synapse/data}:/data
+      - ${SYNAPSE_OVERRIDES_DIR:-./runtime/synapse/overrides}:/overrides:ro
+    networks: [backend]
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8008/_matrix/client/versions', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 25
+
+  proxy:
+    image: docker.io/library/nginx@sha256:3bc3836dc0be3b811f238210360bf8e7ca8a2d0effdae46160bf1f3578710051
+    entrypoint: [nginx]
+    command: [-g, daemon off;]
+    user: '101:101'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    ports: ['${MATRIX_PROXY_BIND:-127.0.0.1:18448}:8080']
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    networks: [edge, backend]
+    depends_on:
+      synapse:
+        condition: service_healthy
+    restart: unless-stopped
+
+  livekit:
+    profiles: [rtc]
+    image: docker.io/livekit/livekit-server@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
+    command: [--config, /etc/livekit.yaml]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports: ['${MATRIX_CALLER_UDP_UPSTREAM_HOST:-127.0.0.1}:${MATRIX_CALLER_UDP_UPSTREAM_PORT:-17882}:7882/udp']
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+      - ${RTC_SECRETS_DIR:-./runtime/rtc}/keys.yaml:/run/matrix-rtc/keys.yaml:ro
+    networks: [edge]
+    restart: unless-stopped
+
+  rtc-api:
+    profiles: [rtc]
+    image: docker.io/library/nginx@sha256:3bc3836dc0be3b811f238210360bf8e7ca8a2d0effdae46160bf1f3578710051
+    entrypoint: [nginx]
+    command: [-g, daemon off;]
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    volumes:
+      - ./rtc-api.conf:/etc/nginx/nginx.conf:ro
+      - ${RTC_SECRETS_DIR:-./runtime/rtc}/tls/server.crt:/run/matrix-rtc/server.crt:ro
+      - ${RTC_SECRETS_DIR:-./runtime/rtc}/tls/server.key:/run/matrix-rtc/server.key:ro
+    networks:
+      backend:
+        aliases: ['${MATRIX_SERVER_NAME:?set MATRIX_SERVER_NAME in .env}']
+      edge: {}
+    restart: unless-stopped
+
+  jwt:
+    profiles: [rtc]
+    image: ghcr.io/element-hq/lk-jwt-service@sha256:b821befeb148929825f1a9059253d9faa0764991f45c07a91db5ad21a81c2dde
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      LIVEKIT_URL: wss://${MATRIX_SERVER_NAME:?set MATRIX_SERVER_NAME in .env}:${MATRIX_HTTPS_PORT:-8448}/livekit/sfu
+      LIVEKIT_FULL_ACCESS_HOMESERVERS: ${MATRIX_SERVER_NAME:?set MATRIX_SERVER_NAME in .env}
+      LIVEKIT_HS_SERVER_NAME: ${MATRIX_SERVER_NAME:?set MATRIX_SERVER_NAME in .env}
+      LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS: ''
+      LIVEKIT_CS_API_URL_OVERRIDES: ${MATRIX_SERVER_NAME:?set MATRIX_SERVER_NAME in .env}=http://synapse:8008
+      LIVEKIT_AS_REGISTRATION_FILE: /run/matrix-rtc/registration.json
+      LIVEKIT_KEY_FILE: /run/matrix-rtc/keys.yaml
+      LIVEKIT_LOG_LEVEL: warn
+      SSL_CERT_FILE: /run/matrix-rtc/ca.crt
+    volumes:
+      - ${SYNAPSE_OVERRIDES_DIR:-./runtime/synapse/overrides}/rtc-registration.json:/run/matrix-rtc/registration.json:ro
+      - ${RTC_SECRETS_DIR:-./runtime/rtc}/keys.yaml:/run/matrix-rtc/keys.yaml:ro
+      - ${RTC_SECRETS_DIR:-./runtime/rtc}/tls/ca.crt:/run/matrix-rtc/ca.crt:ro
+    networks: [backend]
+    depends_on: [livekit, rtc-api]
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, /lk-jwt-service-healthcheck]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  rtc-scope:
+    profiles: [rtc]
+    image: ghcr.io/element-hq/synapse@sha256:673b4223c81a7634fd07d832b939a58f97081cfdaae7cdd2d1664cdcf7611b62
+    entrypoint: [python, -I, /etc/matrix-caller/rtc_scope.py]
+    user: '65534:65534'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ../broker/rtc_scope.py:/etc/matrix-caller/rtc_scope.py:ro
+    networks: [backend]
+    depends_on:
+      jwt:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/mode', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+networks:
+  backend:
+    internal: true
+  edge:
+    internal: true

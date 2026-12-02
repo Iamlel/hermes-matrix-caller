@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling>=1.27"]  # PEP 639 license metadata
+build-backend = "hatchling.build"
+
+[project]
+name = "hermes-matrix-caller"
+version = "0.1.0"
+description = "Hermes plugin: authenticated MatrixRTC voice calls bound to an existing trusted Matrix thread (v0.1 experimental)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.13,<3.15"
+keywords = ["hermes", "matrix", "matrixrtc", "voice"]
+# Core imports only the standard library at module import time. Hermes host modules (hermes_cli,
+# hermes_constants, plugins.plugin_storage, agent.redact) come from the Hermes runtime, not from PyPI.
+# Transport and speech backends are opt-in extras; see docs/PACKAGING.md for the import graph.
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Iamlel/hermes-matrix-caller"
+Repository = "https://github.com/Iamlel/hermes-matrix-caller"
+
+[project.scripts]
+matrix-caller-controller = "matrix_caller.service:main"
+
+[project.optional-dependencies]
+# MatrixRTC signaling + LiveKit media (transport/rtc_signaling.py, transport/matrixrtc.py).
+rtc = ["httpx", "livekit"]
+# Native Element X / Element Web room-state mode with Olm media keys (transport/rtc_native*.py).
+native = ["httpx", "livekit", "aiohttp", "aiosqlite", "mautrix[e2be]"]
+# Optional post-auth cloud TTS/STT (speech/elevenlabs.py).
+elevenlabs = ["websockets"]
+# Local speech recognition (speech/vosk_local.py).
+vosk = ["vosk"]
+
+[tool.hatch.build.targets.wheel]
+# Two MIT-licensed import packages in one distribution: `matrix_caller` (core) and `matrix_caller_verifier`
+# (optional, selected by `auth.verifier`). The AGPL-3.0 Synapse broker under `broker/` is deployed separately.
+packages = ["matrix_caller", "matrix_caller_verifier"]
+exclude = ["**/__pycache__"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "plugin.yaml",
+  "__init__.py",
+  "matrix_caller",
+  "matrix_caller_verifier",
+  "examples",
+  "docs/PACKAGING.md",
+  "LICENSE",
+  "NOTICE",
+  "README.md",
+  "pyproject.toml",
+]
+exclude = ["**/__pycache__"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"
+pythonpath = [".", "tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

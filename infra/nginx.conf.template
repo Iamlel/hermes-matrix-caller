@@ -1,0 +1,74 @@
+# Render to infra/nginx.conf with envsubst:
+#   set -a && . ./infra/.env && set +a
+#   envsubst '${MATRIX_SERVER_NAME} ${MATRIX_HTTPS_PORT}' < infra/nginx.conf.template > infra/nginx.conf
+#
+# NOTE: nginx resolves `synapse` on startup; after recreating the synapse container, always run:
+#   docker compose exec proxy nginx -s reload
+
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log stderr crit;
+
+events { worker_connections 256; }
+
+http {
+    include /etc/nginx/mime.types;
+    access_log off;
+    server_tokens off;
+    client_body_temp_path /tmp/client-body;
+    proxy_temp_path /tmp/proxy;
+    fastcgi_temp_path /tmp/fastcgi;
+    uwsgi_temp_path /tmp/uwsgi;
+    scgi_temp_path /tmp/scgi;
+    client_max_body_size 10m;
+    proxy_read_timeout 75s;
+    proxy_http_version 1.1;
+    proxy_set_header Host ${MATRIX_SERVER_NAME}:${MATRIX_HTTPS_PORT};
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header Connection "";
+    resolver 127.0.0.11 ipv6=off valid=10s;
+
+    map $uri $rtc_signal_route {
+        default signal_other;
+        ~^(?:/livekit/sfu)?/rtc$ signal_v0;
+        ~^(?:/livekit/sfu)?/rtc/v1$ signal_v1;
+        ~^(?:/livekit/sfu)?/rtc/validate$ validate_v0;
+        ~^(?:/livekit/sfu)?/rtc/v1/validate$ validate_v1;
+    }
+    map $uri $rtc_unmatched {
+        default "";
+        ~^/livekit(?:/|$) signal_unmatched;
+        ~^/sfu(?:/|$) exchange_unmatched;
+    }
+    log_format rtc_signal 'rtc_proxy route=$rtc_signal_route status=$status upstream=$upstream_status';
+    log_format rtc_admit 'rtc_proxy route=admit status=$status upstream=$upstream_status';
+    log_format rtc_openid 'rtc_proxy route=openid status=$status upstream=$upstream_status';
+    log_format rtc_discover 'rtc_proxy route=discover status=$status upstream=$upstream_status';
+    log_format rtc_exchange 'rtc_proxy route=exchange status=$status upstream=$upstream_status';
+    log_format rtc_unmatched 'rtc_proxy route=$rtc_unmatched status=$status upstream=$upstream_status';
+
+    server {
+        listen 8080;
+        include /etc/nginx/native/*.conf;
+
+        location = /.well-known/matrix/client { proxy_pass http://synapse:8008; }
+        location /_matrix/client/ { proxy_pass http://synapse:8008; }
+        location ^~ /_matrix/media/ { proxy_pass http://synapse:8008; }
+        location ~ ^/livekit/sfu/rtc(/[a-zA-Z0-9_-]+)*$ {
+            include /etc/nginx/native-auth/*.conf;
+            access_log /dev/stdout rtc_signal;
+            set $sfu livekit:7880;
+            rewrite ^/livekit/sfu(/.*)$ $1 break;
+            proxy_set_header Host ${MATRIX_SERVER_NAME}:${MATRIX_HTTPS_PORT};
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection upgrade;
+            proxy_read_timeout 300s;
+            proxy_pass http://$sfu;
+        }
+        location / {
+            access_log /dev/stdout rtc_unmatched if=$rtc_unmatched;
+            return 404;
+        }
+    }
+}

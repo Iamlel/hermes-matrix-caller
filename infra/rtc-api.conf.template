@@ -1,0 +1,37 @@
+# Render to infra/rtc-api.conf with envsubst:
+#   set -a && . ./infra/.env && set +a
+#   envsubst '${MATRIX_SERVER_NAME} ${MATRIX_HTTPS_PORT}' < infra/rtc-api.conf.template > infra/rtc-api.conf
+
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log stderr crit;
+
+events { worker_connections 64; }
+
+http {
+    access_log off;
+    server_tokens off;
+    client_body_temp_path /tmp/client-body;
+    proxy_temp_path /tmp/proxy;
+    fastcgi_temp_path /tmp/fastcgi;
+    uwsgi_temp_path /tmp/uwsgi;
+    scgi_temp_path /tmp/scgi;
+    resolver 127.0.0.11 ipv6=off valid=10s;
+    include /etc/nginx/rtc-native/*.conf;
+
+    server {
+        listen ${MATRIX_HTTPS_PORT} ssl;
+        server_name ${MATRIX_SERVER_NAME};
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_certificate /run/matrix-rtc/server.crt;
+        ssl_certificate_key /run/matrix-rtc/server.key;
+
+        location = /livekit/sfu/twirp/livekit.RoomService/CreateRoom {
+            limit_except POST { deny all; }
+            set $sfu livekit:7880;
+            rewrite ^/livekit/sfu(/.*)$ $1 break;
+            proxy_pass http://$sfu;
+        }
+        location / { return 404; }
+    }
+}

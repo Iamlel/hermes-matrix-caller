@@ -1,0 +1,49 @@
+# Optional scoped push egress for an isolated Synapse container.
+# Layer on compose.yaml + compose.native.yaml:
+#   docker compose -f compose.yaml -f compose.native.yaml -f compose.push-egress.yaml --profile rtc up -d
+#
+# Synapse stays on the internal `backend` network and shares `push_proxy` only with `push-egress`.
+# `push-egress` allows CONNECT only to exact allowlisted host:port pairs resolving to global unicast IPs.
+
+services:
+  synapse:
+    environment:
+      HTTPS_PROXY: http://push-egress-internal:3128
+      https_proxy: http://push-egress-internal:3128
+      NO_PROXY: localhost,127.0.0.1,::1,synapse,proxy,rtc-api,rtc-scope,jwt,livekit,push-egress,push-egress-internal,${MATRIX_SERVER_NAME:?set MATRIX_SERVER_NAME in .env}
+      no_proxy: localhost,127.0.0.1,::1,synapse,proxy,rtc-api,rtc-scope,jwt,livekit,push-egress,push-egress-internal,${MATRIX_SERVER_NAME:?set MATRIX_SERVER_NAME in .env}
+    networks: [backend, push_proxy]
+    depends_on:
+      push-egress:
+        condition: service_started
+
+  push-egress:
+    image: ghcr.io/element-hq/synapse@sha256:673b4223c81a7634fd07d832b939a58f97081cfdaae7cdd2d1664cdcf7611b62
+    entrypoint: [python, /opt/push-egress/push_egress_proxy.py]
+    command: [--listen, 'push-egress-internal:3128', --allow, '${PUSH_GATEWAY_ALLOW:-matrix.org:443}']
+    user: '65534:65534'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    environment:
+      PYTHONUNBUFFERED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    volumes:
+      - ./push_egress_proxy.py:/opt/push-egress/push_egress_proxy.py:ro
+    healthcheck:
+      test: [CMD, python, /opt/push-egress/push_egress_proxy.py, --check, 'push-egress-internal:3128']
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    networks:
+      push_proxy:
+        # Keep the bind target off the outbound bridge; the service name appears on both.
+        aliases: [push-egress-internal]
+      push_egress: {}
+    restart: unless-stopped
+
+networks:
+  push_proxy:
+    internal: true
+  push_egress: {}

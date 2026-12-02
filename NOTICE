@@ -1,0 +1,22 @@
+hermes-matrix-caller
+Copyright (c) 2026 Iamlel.
+Licensed under the MIT License (see LICENSE), except for the separate Synapse broker
+under broker/ which is licensed under the GNU Affero General Public License v3.0
+(see broker/LICENSE).
+
+This product includes code adapted from the following MIT-licensed work:
+
+  Hermes Agent pull request #104053, "feat(gateway): join MatrixRTC / Element Call from /voice join"
+  https://github.com/NousResearch/hermes-agent/pull/104053
+  Head 609c91322802d6fd23749cff1022225bb0115008 in the hayaksi1/hermes-agent fork, authored by GitHub user hayaksi1.
+  Copyright (c) 2025 Nous Research. MIT License.
+  Adapted parts: the LiveKit PCM publisher/receiver path in matrix_caller/transport/matrixrtc.py.
+
+  Hermes Agent v0.23.0, agent/redact.py (lines 1740-1759)
+  https://github.com/NousResearch/hermes-agent
+  Copyright (c) 2025 Nous Research. MIT License.
+  Adapted parts: the fail-closed Bearer-residue egress wrapper around redact_sensitive_text(force=True) in matrix_caller/policy.py.
+
+Referenced but not copied: Bellmouth (Apache-2.0) and MindRoom (Apache-2.0); see docs/PACKAGING.md.
+AGPL-3.0 upstream projects (Element Call, Element X, lk-jwt-service, Synapse) are not bundled;
+broker/ is licensed under AGPL-3.0 because broker/native_broker.py imports Synapse internals.

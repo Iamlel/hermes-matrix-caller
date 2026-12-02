@@ -1,0 +1,56 @@
+# Synthetic example of the matrix-caller section of a Hermes profile config.yaml.
+# Every identifier is a placeholder on example.org. No secret ever goes in this file:
+# the caller-check rule is read from the environment variable named by auth.rule_env,
+# the RTC bot's own device session lives in bot.json next to rtc.assignment_file, and
+# an optional ElevenLabs API key lives in a mode-0600 file at speech/elevenlabs.key.
+plugins:
+  enabled: [matrix-caller]
+  entries:
+    matrix-caller:
+      settings:
+        transport: matrixrtc
+        default_recipient: owner
+        allowed_origin_platforms: [matrix]
+        recipients:
+          owner:
+            matrix_user_id: "@owner:example.org"
+            room_id: "!call-media-room:example.org"
+            # Use EITHER device_id (room.json v1) OR owner_master_key (room.json v2/v3; 43-char unpadded base64), never both.
+            device_id: OWNERPHONE
+            rtc_mode: native
+        # Opt-in calling by exact room ID (optional, off here).
+        # To enable: set enabled: true for one or more private encrypted non-federating 1:1 rooms listed in
+        # MATRIX_ALLOWED_ROOMS and in room.json (v2 for one room, v3 for multiple rooms).
+        eligible_rooms:
+          - room_id: "!call-media-room:example.org"
+            enabled: false
+        ring:
+          enabled: false
+          request_ttl_s: 90
+          max_per_hour: 3
+          max_per_day: 10
+          decline_cooldown_s: 600
+          inbound: false
+        rtc:
+          server_name: example.org
+          origin: https://matrix.example.org:8448
+          sfu_url: wss://matrix.example.org:8448/livekit/sfu
+          assignment_file: rtc-native/room.json
+        auth:
+          verifier: mental_math
+          mode: env
+          rule_env: MATRIX_CALLER_AUTH_RULE
+          inputs: {a: 2, b: 2}
+          answer_digits: [2, 3]
+          max_attempts: 3
+        speech:
+          # provider: local (default, eSpeak NG) or elevenlabs (post-auth TTS only; fails open to local)
+          provider: local
+          # stt_provider: local (default, Vosk) or elevenlabs (post-auth STT only; pre-auth digits ALWAYS stay local)
+          stt_provider: local
+          prompt_pack_dir: speech/prompts
+          vosk_model_dir: speech/vosk-model
+          espeak_root: speech/espeak
+        limits:
+          ring_timeout_s: 45
+          max_call_s: 900

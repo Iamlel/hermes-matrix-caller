@@ -1,0 +1,899 @@
+"""Production controller entrypoint for the Hermes default profile. Portable: no lab module is imported.
+
+The gateway-side plugin (``plugin.py``) only writes durable call requests into its profile's plugin-data store.
+This module is the separate controller process that serves them, bound to exactly that same profile:
+
+* One profile home, resolved the way Hermes resolves it (an explicit ``HERMES_HOME`` must agree), gives the call
+  store (the plugin's own data directory, which must lie inside that home), the owner bridge
+  (``HermesGatewayBridge`` refuses a discovered gateway of any other profile) and the RTC room assignment
+  (``rtc.assignment_file``). Calls therefore continue the conversation that requested them, in that profile.
+* Every claimed call is re-checked against its trusted conversation origin before it is dialed
+  (``ProfileCallController``): an interactive call needs its origin session on an allowed platform and the
+  default recipient; a scheduled call needs the cron-route origin, and ``ScheduledCalls.dial_gate`` then
+  re-checks the approved route as before.
+* Only the existing enrolled owner, the owner's existing pinned device and the existing two-member native room
+  are used. Nothing here creates rooms, devices, tokens or approvals while running.
+* The RTC bot uses its own device session record and Olm store next to the room assignment, never the text
+  gateway's token, device or store. One exclusive lock per plugin data directory and one per RTC device keep a
+  single writer for each.
+* Bot-first ringing (``run --ring-first``) is only for an installed owner bundle and consumes that bundle's
+  one-shot ring approval through the store (``RingGate``). Restart recovery (``CallController.start``) fails a
+  claimed but unfinished ring closed, so it can never be claimed again.
+
+Approvals are only ever opened by the explicit operator subcommands ``authorize-owner-call`` and
+``authorize-ring`` (each needs ``--owner-approved``), never by ``run``, ``check`` or anything implicit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import fcntl
+import hmac
+import io
+import json
+import logging
+import os
+import signal
+import stat
+import time
+from collections.abc import Callable, Collection, Iterator, Mapping
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+from .config import ConfigError, EligibleRoom, Recipient, Settings, load_settings
+from .controller import CallController
+from .eligible import enabled_room_ids, find_room, policy_fingerprint
+from .native_rtc import NativeRoom
+from .origin import DM_PREFIX, OriginError, origin_room
+from .owner_trust import RoomAssignmentV2, load_assignment
+from .scheduled_calls import CRON_PLATFORM
+from .speech.fallback import (
+    ELEVENLABS_KEY_REL,
+    build_stt_factory,
+    build_synthesizer,
+    check_elevenlabs_key_file,
+    valid_voice_id,
+)
+from .store import TERMINAL_STATES, CallRecord, CallStore, Origin, TrialApprovalError
+from .verifier import CallerVerifier, load_verifier
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["InboundWatcher", "ProfileBinding", "ProfileCallController", "ServicePlan", "call_ring_gate",
+           "read_session_id", "bind_profile", "build_parser", "build_service_stt_factory",
+           "build_service_synthesizer",
+           "build_transport", "check_text_separation", "exclusive_lock", "load_profile_settings", "main",
+           "native_bot", "origin_refusal", "plan_service", "read_text_env", "resolve_home", "ring_gate",
+           "run_service", "speech_paths"]
+
+PLUGIN_NAME = "matrix-caller"
+#: The text gateway's profile settings this controller reads, only to prove it stays separate from them.
+TEXT_TOKEN_ENV = "MATRIX_ACCESS_TOKEN"
+TEXT_DEVICE_ENV = "MATRIX_DEVICE_ID"
+TYPED_ROOMS_ENV = "MATRIX_ALLOWED_ROOMS"
+MEDIA_ROOMS_ENV = "MATRIX_CALL_MEDIA_ROOMS"
+ALLOWED_USERS_ENV = "MATRIX_ALLOWED_USERS"
+E2EE_ENV = "MATRIX_E2EE_MODE"
+TEXT_ENV_KEYS = (TEXT_TOKEN_ENV, TEXT_DEVICE_ENV, TYPED_ROOMS_ENV, MEDIA_ROOMS_ENV, ALLOWED_USERS_ENV, E2EE_ENV)
+#: The RTC bot's own device session record, next to the room assignment (as the reviewed lab layout).
+BOT_RECORD = "bot.json"
+CONTROLLER_LOCK = "controller.lock"
+SPEECH_DIRS = ("prompt_pack_dir", "vosk_model_dir", "espeak_root")
+_MAX_FILE = 1 << 20
+_MAX_SESSIONS_FILE = 64 << 20
+
+
+# ── private files and locks ─────────────────────────────────────────────────────────────────────────
+
+
+def _read_owned(path: Path, label: str, *, private: bool) -> bytes:
+    """Bytes of a regular file owned by this user, opened without following a symlink. ``private`` needs mode
+    0600; otherwise the file must at least not be group/other writable. Errors name ``label`` only."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise ConfigError(f"{label} is missing or is a symlink") from None
+    try:
+        info = os.fstat(fd)
+        mode = stat.S_IMODE(info.st_mode)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or (mode != 0o600 if private else mode & 0o022)):
+            wanted = "mode 0600" if private else "not group/other writable"
+            raise ConfigError(f"{label} must be a regular file owned by this user ({wanted})")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(_MAX_FILE + 1)
+    finally:
+        os.close(fd)
+    if len(data) > _MAX_FILE:
+        raise ConfigError(f"{label} is implausibly large")
+    return data
+
+
+@contextlib.contextmanager
+def exclusive_lock(path: Path, what: str) -> Iterator[None]:
+    """Non-blocking exclusive ``flock`` held for the block; a second holder is refused, never waited for."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise ConfigError(f"the {what} lock cannot be opened") from None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ConfigError(f"another process already holds the {what} lock") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+# ── profile binding (the default-profile conversation origin) ──────────────────────────────────────
+
+
+def resolve_home(environ: Mapping[str, str], *, hermes_home: Callable[[], Any] | None = None) -> Path:
+    """The profile home exactly as Hermes resolves it. An explicit ``HERMES_HOME`` that names anything else is a
+    split binding (store of one profile, gateway of another) and is refused."""
+    if hermes_home is None:
+        from hermes_constants import get_hermes_home as hermes_home
+    try:
+        home = Path(hermes_home())
+    except Exception:
+        raise ConfigError("the Hermes profile home could not be resolved") from None
+    if not home.is_absolute() or not home.is_dir():
+        raise ConfigError("the Hermes profile home must be an existing absolute directory")
+    explicit = environ.get("HERMES_HOME")
+    if explicit and Path(explicit).resolve() != home.resolve():
+        raise ConfigError("HERMES_HOME does not name the profile Hermes resolves; refusing a split binding")
+    return home.resolve()
+
+
+@dataclass(frozen=True)
+class ProfileBinding:
+    home: Path
+    data_dir: Path
+
+    @property
+    def store_path(self) -> Path:
+        return self.data_dir / "calls.db"  # the plugin's own ``_data_dir() / "calls.db"``
+
+    @property
+    def lock_path(self) -> Path:
+        return self.data_dir / CONTROLLER_LOCK
+
+
+def bind_profile(environ: Mapping[str, str], *, hermes_home: Callable[[], Any] | None = None,
+                 data_dir: Callable[[], Any] | None = None) -> ProfileBinding:
+    """Bind the controller to the same store the profile's plugin writes. The data directory comes from the
+    plugin's own resolver (so the two can never drift apart) and must lie inside the resolved home."""
+    home = resolve_home(environ, hermes_home=hermes_home)
+    if data_dir is None:
+        from .plugin import _data_dir as data_dir
+    try:
+        directory = Path(data_dir())
+    except Exception:
+        raise ConfigError("the plugin data directory could not be resolved") from None
+    if not directory.is_absolute() or not directory.resolve().is_relative_to(home):
+        raise ConfigError("the plugin's call store is outside the bound profile home")
+    return ProfileBinding(home, directory.resolve())
+
+
+def load_profile_settings(*, config_loader: Callable[[], Any] | None = None) -> Settings:
+    """The profile's ``plugins.entries.matrix-caller.settings``; the plugin gate must be enabled there."""
+    if config_loader is None:
+        from hermes_cli.config import load_config_readonly as config_loader
+    try:
+        config = config_loader()
+    except Exception:
+        raise ConfigError("the profile configuration could not be read") from None
+    plugins = config.get("plugins") if isinstance(config, Mapping) else None
+    enabled = plugins.get("enabled") if isinstance(plugins, Mapping) else None
+    if not isinstance(enabled, (list, tuple)) or PLUGIN_NAME not in enabled:
+        raise ConfigError("the profile must enable the matrix-caller policy gate")
+    try:
+        raw = plugins["entries"][PLUGIN_NAME]["settings"]
+    except (KeyError, TypeError):
+        raise ConfigError("the profile has no matrix-caller settings") from None
+    return load_settings(raw)
+
+
+def read_text_env(home: Path, environ: Mapping[str, str]) -> dict[str, str]:
+    """The text gateway's room/user/device settings, from the private profile ``.env`` when it exists, else from
+    the process environment. Only ``TEXT_ENV_KEYS`` are kept; the token is used for one comparison only."""
+    path = home / ".env"
+    if not os.path.lexists(path):
+        return {key: value for key in TEXT_ENV_KEYS if isinstance(value := environ.get(key), str) and value}
+    data = _read_owned(path, "the profile .env", private=True)
+    try:
+        from dotenv import dotenv_values
+    except ImportError:
+        raise ConfigError("reading the profile .env needs python-dotenv (part of the Hermes runtime)") from None
+    try:
+        values = dotenv_values(stream=io.StringIO(data.decode("utf-8")), interpolate=False)
+    except Exception:
+        raise ConfigError("the profile .env could not be parsed") from None
+    return {key: value for key in TEXT_ENV_KEYS if isinstance(value := values.get(key), str) and value}
+
+
+# ── existing owner, pinned device, existing room; separation from the text gateway ────────────────
+
+
+def _names(value: str | None) -> list[str]:
+    return [part.strip() for part in (value or "").split(",") if part.strip()]
+
+
+def check_text_separation(peer: Recipient, text_env: Mapping[str, str], *, exact_owner: bool,
+                          same_dm: bool = False, eligible_rooms: Collection[str] = ()) -> None:
+    """The call room is the media room and never a typed chat room; text is E2EE-required; the enrolled owner is
+    the text gateway's allowed user (the only one when ``exact_owner``).
+
+    ``same_dm`` (eligible-room mode) is the deliberate exception: the call happens in the very DM the owner types
+    in, so the call room(s) must BE among the typed rooms and no separate media room is configured. Everything else
+    (a non-empty typed list, required E2EE, the owner as allowed user) still applies."""
+    typed = _names(text_env.get(TYPED_ROOMS_ENV))
+    if not typed:
+        raise ConfigError("the text gateway must be pinned to its typed room before calls are served")
+    if same_dm:
+        required_rooms = tuple(eligible_rooms) if eligible_rooms else (peer.room_id,)
+        if any(room_id not in typed for room_id in required_rooms):
+            raise ConfigError("the eligible call room must be one of the text gateway's typed rooms")
+    else:
+        if peer.room_id in typed:
+            raise ConfigError("the call room must be the media room, never a typed chat room")
+        media = _names(text_env.get(MEDIA_ROOMS_ENV))
+        if media and peer.room_id not in media:
+            raise ConfigError("the call room is not the configured call media room")
+    if text_env.get(E2EE_ENV) != "required":
+        raise ConfigError("encrypted text (MATRIX_E2EE_MODE=required) must be configured before calls")
+    users = _names(text_env.get(ALLOWED_USERS_ENV))
+    if peer.matrix_user_id not in users or (exact_owner and users != [peer.matrix_user_id]):
+        raise ConfigError("the enrolled owner must be the text gateway's allowed Matrix user")
+
+
+def native_bot(home: Path, settings: Settings, peer: Recipient,
+               text_env: Mapping[str, str], *,
+               eligible_rooms: Collection[str] = ()) -> tuple[NativeRoom | RoomAssignmentV2, dict[str, str], Path]:
+    """The existing room assignment, the RTC bot's own device session record and its Olm store directory.
+
+    Fails closed unless the enrolled owner, pinned device and room(s) match the assignment, the record's device is
+    the assignment's bot device, and that session is provably not the text gateway's (token and/or device)."""
+    profile = settings.rtc
+    if profile is None:
+        raise ConfigError("native calling needs the profile's rtc section; there is no default")
+    path = profile.assignment_path(home)
+    if not path.resolve().is_relative_to(home):
+        raise ConfigError("the room assignment resolves outside the profile home")
+    _read_owned(path, "the room assignment", private=False)
+    assignment: NativeRoom | RoomAssignmentV2
+    try:
+        loaded = load_assignment(path, profile)
+        assignment = NativeRoom.read(path, profile) if loaded.version == 1 else loaded
+    except (OSError, ValueError, TypeError):
+        raise ConfigError("the room assignment is invalid") from None
+    if isinstance(assignment, RoomAssignmentV2):
+        # Version 2/3: the owner is identified by the master key; no device is pinned for the owner.
+        if (peer.room_id not in assignment.room_ids or not peer.owner_master_key or peer.device_id
+                or peer.owner_master_key != assignment.owner_master_key
+                or peer.matrix_user_id != assignment.owner_user_id
+                or (eligible_rooms and not set(eligible_rooms) <= set(assignment.room_ids))):
+            raise ConfigError("the enrolled owner, master key and room do not match the existing room assignment")
+    elif (peer.owner_master_key or peer.room_id != assignment.room_id
+            or assignment.devices.get(peer.matrix_user_id) != peer.device_id
+            or (eligible_rooms and not set(eligible_rooms) <= {assignment.room_id})):
+        raise ConfigError("the enrolled owner, pinned device and room do not match the existing room assignment")
+    try:
+        record = json.loads(_read_owned(path.with_name(BOT_RECORD), "the RTC bot session record", private=True))
+    except ValueError:
+        raise ConfigError("the RTC bot session record is not valid JSON") from None
+    values = [record.get(key) if isinstance(record, dict) else None for key in ("mxid", "device", "token")]
+    if not all(isinstance(value, str) and value for value in values):
+        raise ConfigError("the RTC bot session record is incomplete")
+    bot, device, token = values
+    if isinstance(assignment, RoomAssignmentV2):
+        if bot == peer.matrix_user_id or bot != assignment.bot_user_id or device != assignment.bot_device_id:
+            raise ConfigError("the RTC bot device does not match the room assignment")
+    elif bot == peer.matrix_user_id or assignment.devices.get(bot) != device:
+        raise ConfigError("the RTC bot device does not match the room assignment")
+    text_token, text_device = text_env.get(TEXT_TOKEN_ENV), text_env.get(TEXT_DEVICE_ENV)
+    if not text_token and not text_device:
+        raise ConfigError("cannot prove the RTC device is separate from the text gateway device")
+    if ((text_token and hmac.compare_digest(text_token.encode(), token.encode()))
+            or (text_device and text_device == device)):
+        raise ConfigError("the RTC bot must use its own device session, never the text gateway's")
+    return assignment, {"mxid": bot, "device": device, "token": token}, path.parent / "crypto" / f"bot-{device}"
+
+
+def speech_paths(home: Path, settings: Settings) -> Mapping[str, Path]:
+    """Local speech runtime directories inside the profile home, plus speech provider validation."""
+    provider = settings.speech.get("provider", "local")
+    if provider not in ("local", "elevenlabs"):
+        raise ConfigError("speech.provider must be 'local' or 'elevenlabs'")
+    stt_provider = settings.speech.get("stt_provider", "local")
+    if stt_provider not in ("local", "elevenlabs"):
+        raise ConfigError("speech.stt_provider must be 'local' or 'elevenlabs'")
+    if provider == "elevenlabs" and not valid_voice_id(settings.speech.get("voice_id", "")):
+        raise ConfigError("speech.voice_id must be a plain ElevenLabs voice id")
+    paths: dict[str, Path] = {}
+    for key in SPEECH_DIRS:
+        value = settings.speech.get(key, "")
+        path = (home / value).resolve() if isinstance(value, str) and value and not value.startswith("/") else None
+        if path is None or not path.is_relative_to(home) or path == home or not path.is_dir():
+            raise ConfigError(f"speech.{key} must name an existing directory inside the profile home")
+        paths[key] = path
+    return MappingProxyType(paths)
+
+
+@dataclass(frozen=True)
+class ServicePlan:
+    """Everything the controller needs, validated offline (no network, no store writes)."""
+
+    binding: ProfileBinding
+    settings: Settings
+    peer: Recipient
+    assignment: NativeRoom | RoomAssignmentV2
+    record: Mapping[str, str] = field(repr=False)
+    crypto_dir: Path
+    verifier: CallerVerifier
+    speech: Mapping[str, Path]
+    ring_first: bool = False
+    #: Same-DM mode: the primary enabled eligible room matching ``peer.room_id`` (``None`` in legacy mode).
+    eligible: EligibleRoom | None = None
+    #: Same-DM mode: all enabled eligible rooms (empty in legacy mode).
+    eligible_rooms: tuple[EligibleRoom, ...] = ()
+    speech_provider: str = "local"
+    speech_stt_provider: str = "local"
+    speech_voice_id: str = ""
+    speech_language_code: str = ""
+    speech_key_status: str = ""
+
+    @property
+    def durable_ring(self) -> bool:
+        """Durable (non-trial) ring and/or inbound serving, from ``settings.ring``."""
+        return self.eligible is not None and (self.settings.ring.enabled or self.settings.ring.inbound)
+
+    @property
+    def device_lock(self) -> Path:
+        return self.crypto_dir.parent / f"{self.crypto_dir.name}.lock"
+
+
+def plan_service(binding: ProfileBinding, settings: Settings, environ: Mapping[str, str],
+                 text_env: Mapping[str, str], *, ring_first: bool = False) -> ServicePlan:
+    """Validate the whole production configuration without touching the network or the call store."""
+    if settings.transport != "matrixrtc":
+        raise ConfigError("the production controller only drives real MatrixRTC calls")
+    peers = list(settings.recipients.values())
+    if len(peers) != 1 or peers[0].name != settings.default_recipient:
+        raise ConfigError("the production controller serves exactly one enrolled owner, the default recipient")
+    peer = peers[0]
+    if peer.rtc_mode != "native" or not (peer.device_id or peer.owner_master_key) or not peer.room_id:
+        raise ConfigError("the enrolled owner needs a pinned native device or master key and an existing call room")
+    if ring_first and settings.owner_trial_id is None:
+        raise ConfigError("bot-first ringing needs an installed owner bundle and its one-shot ring approval")
+    eligible: EligibleRoom | None = None
+    eligible_rooms: tuple[EligibleRoom, ...] = ()
+    enabled_ids: tuple[str, ...] = ()
+    if settings.eligible_rooms:
+        enabled = [room for room in settings.eligible_rooms if room.enabled]
+        if not enabled:
+            raise ConfigError("at least one eligible room must be enabled")
+        if ring_first or settings.owner_trial_id is not None:
+            raise ConfigError("an owner bundle and --ring-first are not used with eligible rooms")
+        enabled_ids = tuple(room.room_id for room in enabled)
+        if peer.room_id not in enabled_ids:
+            raise ConfigError("the enrolled owner's room must be an enabled eligible room")
+        eligible = next(room for room in enabled if room.room_id == peer.room_id)
+        eligible_rooms = tuple(enabled)
+    elif settings.ring.enabled or settings.ring.inbound:
+        raise ConfigError("ring settings need an enabled eligible room")
+    check_text_separation(peer, text_env, exact_owner=ring_first or settings.owner_trial_id is not None,
+                          same_dm=eligible is not None, eligible_rooms=enabled_ids)
+    assignment, record, crypto_dir = native_bot(binding.home, settings, peer, text_env, eligible_rooms=enabled_ids)
+    speech = speech_paths(binding.home, settings)
+    speech_provider = settings.speech.get("provider", "local")
+    speech_stt_provider = settings.speech.get("stt_provider", "local")
+    speech_voice_id = settings.speech.get("voice_id", "") if speech_provider == "elevenlabs" else ""
+    speech_language_code = settings.speech.get("language_code", "") if speech_stt_provider == "elevenlabs" else ""
+    speech_key_status = ""
+    if speech_provider == "elevenlabs" or speech_stt_provider == "elevenlabs":
+        key_ok, key_reason = check_elevenlabs_key_file(binding.home / ELEVENLABS_KEY_REL)
+        speech_key_status = "ok" if key_ok else f"local_fallback:{key_reason}"
+    verifier = load_verifier(settings, environ)
+    if getattr(verifier, "name", "none") == "none" or getattr(verifier, "demo", True) is not False:
+        raise ConfigError("real calls need a configured, non-demonstration caller verifier")
+    if eligible_rooms:
+        assigned = set(assignment.room_ids) if isinstance(assignment, RoomAssignmentV2) else {assignment.room_id}
+        if not set(enabled_ids) <= assigned:
+            raise ConfigError("the room assignment does not cover all enabled eligible rooms")
+    return ServicePlan(binding, settings, peer, assignment, MappingProxyType(record), crypto_dir, verifier, speech,
+                       ring_first, eligible, eligible_rooms=eligible_rooms, speech_provider=speech_provider,
+                       speech_stt_provider=speech_stt_provider, speech_voice_id=speech_voice_id,
+                       speech_language_code=speech_language_code, speech_key_status=speech_key_status)
+
+
+# ── one-shot ring approval and the origin-bound controller ────────────────────────────────────────
+
+
+def ring_gate(store: CallStore, trial_id: str | None, *, clock: Callable[[], float] = time.time) -> Any:
+    """The bundle's persistent one-shot ring approval as a ``RingGate``: ``claim`` consumes it (raising when none
+    is open, expired or already used) and ``finish`` records the outcome once. A claim left without an outcome by
+    a crash is failed closed by ``CallStore.recover_after_restart``."""
+    from .transport.matrixrtc import RingGate
+
+    if not isinstance(trial_id, str) or not trial_id:
+        raise ConfigError("a ring gate needs the installed owner bundle")
+    return RingGate(claim=lambda: store.claim_ring(trial_id, now=clock()),
+                    finish=lambda outcome: store.finish_ring(trial_id, outcome, now=clock()))
+
+
+def call_ring_gate(store: CallStore, call_id: str, *, clock: Callable[[], float] = time.time) -> Any:
+    """One call's durable ring request as a ``RingGate``: ``claim`` consumes it (``ring_expired`` when past its TTL
+    or already used) before the first Matrix write; ``finish`` records the outcome once."""
+    from .transport.matrixrtc import RingGate
+
+    return RingGate(claim=lambda: store.claim_call_ring(call_id, now=clock()),
+                    finish=lambda outcome: store.finish_call_ring(call_id, outcome, now=clock()))
+
+
+def origin_refusal(rec: CallRecord, settings: Settings,
+                   assignment_room: str | Collection[str] | None = None) -> str | None:
+    """Why a claimed call may not be dialed from its recorded origin, or ``None``."""
+    origin = rec.origin
+    if not origin.session_id:
+        return "origin_missing"
+    if settings.eligible_rooms:
+        return _eligible_refusal(rec, settings, assignment_room)
+    if rec.cron_execution_id is not None or rec.cron_job_id is not None:
+        if origin.platform != CRON_PLATFORM or not rec.cron_job_id or not rec.cron_execution_id:
+            return "origin_mismatch"
+        return None  # the approved route is re-checked by ScheduledCalls.dial_gate
+    if origin.platform == CRON_PLATFORM or origin.platform not in settings.allowed_origin_platforms:
+        return "origin_platform_not_allowed"
+    if rec.recipient != settings.default_recipient:
+        return "origin_recipient_mismatch"
+    return None
+
+
+def _eligible_refusal(rec: CallRecord, settings: Settings,
+                      assignment_room: str | Collection[str] | None) -> str | None:
+    """Same-DM mode: the stored binding must still match an enabled room, an assigned room, and the
+    current room policy. A row written before the binding existed (null columns) is never dialed."""
+    origin = rec.origin
+    scheduled = rec.cron_execution_id is not None or rec.cron_job_id is not None
+    if scheduled:
+        if origin.platform != CRON_PLATFORM or not rec.cron_job_id or not rec.cron_execution_id:
+            return "origin_mismatch"
+    elif origin.platform not in settings.allowed_origin_platforms or origin.platform == CRON_PLATFORM:
+        return "origin_platform_not_allowed"
+    if rec.recipient != settings.default_recipient:
+        return "origin_recipient_mismatch"
+    if rec.direction not in ("rendezvous", "ring", "inbound") or (scheduled and rec.direction != "ring"):
+        return "origin_direction_invalid"
+    if rec.direction == "ring" and not settings.ring.enabled:
+        return "ring_disabled"
+    if rec.direction == "inbound" and not settings.ring.inbound:
+        return "inbound_disabled"
+    if not rec.target_room_id or not rec.origin_room_id or not rec.room_policy_fingerprint:
+        return "room_binding_missing"
+    enabled = enabled_room_ids(settings)
+    try:
+        # The route key is re-parsed, never trusted from a stored room column alone.
+        parsed = origin_room(origin.route_key, "matrix", enabled)
+    except OriginError:
+        return "origin_room_invalid"
+    if isinstance(assignment_room, str):
+        allowed_assigned = {assignment_room} if assignment_room else set()
+    elif assignment_room is not None:
+        allowed_assigned = {room_id for room_id in assignment_room if isinstance(room_id, str) and room_id}
+    else:
+        allowed_assigned = set()
+    if not allowed_assigned or not (parsed == rec.origin_room_id == rec.target_room_id) or parsed not in allowed_assigned:
+        return "origin_room_mismatch"
+    room, recipient = find_room(settings, parsed), settings.recipients.get(rec.recipient)
+    if room is None or recipient is None or recipient.room_id not in enabled:
+        return "origin_room_disabled"
+    if rec.room_policy_fingerprint != policy_fingerprint(settings, room, recipient):
+        return "room_policy_drift"
+    return None
+
+
+def read_session_id(home: Path, route_key: str) -> str | None:
+    """The DM's current session id from ``<home>/sessions/sessions.json`` (Hermes' routing-index mirror: a mapping
+    of session key to an entry with ``session_id``). Read-only; ``None`` on anything missing or malformed."""
+    path = home / "sessions" / "sessions.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or (stat.S_IMODE(info.st_mode) & 0o022) or info.st_size > _MAX_SESSIONS_FILE):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(_MAX_SESSIONS_FILE + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(raw) > _MAX_SESSIONS_FILE:
+        return None
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        entry = data.get(route_key)
+        if not isinstance(entry, dict) or entry.get("session_key", route_key) != route_key:
+            return None
+        session_id = entry.get("session_id")
+    except (ValueError, TypeError):
+        return None
+    return session_id if isinstance(session_id, str) and 0 < len(session_id) <= 256 else None
+
+
+class InboundWatcher:
+    """The owner starts the room call in an opted-in DM: watch enabled room(s) for a fresh, cross-signed owner join
+    while the bot is idle (no live bot membership), then record an ``inbound`` call.
+
+    Nothing is opened before the caller check: the DM's current session id is only read (never written) from
+    ``sessions.json`` and goes into the call record; the call then runs the same mental-math verifier as any
+    other call before any context is attached. Every failure here is closed and silent toward the owner."""
+
+    def __init__(self, *, signaling: Any, store: CallStore, settings: Settings, peer: Recipient,
+                 room: EligibleRoom | None = None, rooms: Collection[EligibleRoom] = (),
+                 home: Path, clock: Callable[[], float] = time.time) -> None:
+        watched = tuple(rooms) if rooms else ((room,) if room is not None else ())
+        if not watched:
+            raise ValueError("InboundWatcher requires at least one eligible room")
+        self.signaling, self.store, self.settings, self.peer = signaling, store, settings, peer
+        self.rooms: tuple[EligibleRoom, ...] = watched
+        self.room: EligibleRoom = room if room is not None else watched[0]
+        self.home, self.clock = home, clock
+        self.route_key = DM_PREFIX + self.room.room_id
+        self.since: str | None = None
+        self.armed_ms = 0
+
+    def reset(self) -> None:
+        """Forget the sync position (after any call): events from before now never count as an owner call."""
+        self.since = None
+
+    def _peer_for(self, room: EligibleRoom) -> Recipient:
+        return self.peer if room.room_id == self.peer.room_id else replace(self.peer, room_id=room.room_id)
+
+    async def poll(self) -> tuple[CallRecord, Any] | None:
+        from .transport.rtc_signaling import SignalingError, now_ms, room_changed
+
+        try:
+            if len(self.rooms) == 1:
+                only = self.rooms[0]
+                peer = self._peer_for(only)
+                if self.since is None:
+                    await self.signaling.verify_room(peer)
+                    self.since, _ = await self.signaling.sync(only.room_id)
+                    self.armed_ms = now_ms()
+                    return None
+                self.since, events = await self.signaling.sync(only.room_id, self.since)
+                users = {self.signaling.bot_id, self.peer.matrix_user_id}
+                if any(room_changed(event, users) for event in events):
+                    raise SignalingError("room changed")
+                joins = {}
+                for event in events:
+                    member = self.signaling.parse_join(event, peer, self.signaling.sfu, armed_ms=self.armed_ms,
+                                                       now_ms=now_ms())
+                    if member is not None:
+                        joins[member.event_id] = member
+                if any(event.get("type") in self._member_types() and event.get("sender") == self.signaling.bot_id
+                       and event.get("content") for event in events):
+                    raise SignalingError("bot membership is live")
+                if not joins:
+                    return None
+                if len(joins) != 1:
+                    raise SignalingError("ambiguous owner join")
+                (member,) = joins.values()
+                await self.signaling.verify_room(peer)
+                await self.signaling.verify_membership(only.room_id, member)  # exactly the owner's membership
+                return self._record(member, only)
+
+            room_ids = [r.room_id for r in self.rooms]
+            if self.since is None:
+                for watched_room in self.rooms:
+                    await self.signaling.verify_room(self._peer_for(watched_room))
+                self.since, _ = await self.signaling.sync_rooms(room_ids)
+                self.armed_ms = now_ms()
+                return None
+            self.since, by_room = await self.signaling.sync_rooms(room_ids, self.since)
+            users = {self.signaling.bot_id, self.peer.matrix_user_id}
+            matched: list[tuple[EligibleRoom, Any]] = []
+            for watched_room in self.rooms:
+                events = by_room.get(watched_room.room_id, [])
+                if any(room_changed(event, users) for event in events):
+                    raise SignalingError("room changed")
+                if any(event.get("type") in self._member_types() and event.get("sender") == self.signaling.bot_id
+                       and event.get("content") for event in events):
+                    raise SignalingError("bot membership is live")
+                room_peer = self._peer_for(watched_room)
+                room_joins = {}
+                for event in events:
+                    member = self.signaling.parse_join(event, room_peer, self.signaling.sfu, armed_ms=self.armed_ms,
+                                                       now_ms=now_ms())
+                    if member is not None:
+                        room_joins[member.event_id] = member
+                for member in room_joins.values():
+                    matched.append((watched_room, member))
+            if not matched:
+                return None
+            if len(matched) != 1:
+                raise SignalingError("ambiguous owner join")
+            (target_room, member), = matched
+            target_peer = self._peer_for(target_room)
+            await self.signaling.verify_room(target_peer)
+            await self.signaling.verify_membership(target_room.room_id, member)
+            return self._record(member, target_room)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, (SignalingError, TrialApprovalError)) else type(exc).__name__
+            logger.info("matrix-caller: inbound watch refused (%s)", reason)
+            self.since = None  # re-arm from a fresh position; a bad batch never leaves a half-trusted state
+            return None
+
+    @staticmethod
+    def _member_types() -> tuple[str, ...]:
+        from .native_rtc import MEMBER_EVENTS
+
+        return MEMBER_EVENTS
+
+    def _record(self, member: Any, room: EligibleRoom | None = None) -> tuple[CallRecord, Any]:
+        target = self.room if room is None else room
+        route_key = DM_PREFIX + target.room_id
+        session_id = read_session_id(self.home, route_key)
+        if session_id is None:
+            raise TrialApprovalError("inbound_session_unavailable")
+        if self.store.aliases_revoked(session_id):
+            raise TrialApprovalError("inbound_session_revoked")
+        rec = self.store.create_inbound_call(
+            Origin(session_id, route_key, "matrix"), recipient=self.settings.default_recipient,
+            target_room_id=target.room_id, origin_room_id=target.room_id,
+            room_policy_fingerprint=policy_fingerprint(self.settings, target, self.peer),
+            now=self.clock(), ring_settings=self.settings.ring)
+        return rec, member
+
+
+class ProfileCallController(CallController):
+    """``CallController`` with the origin re-check before dialing and metadata-only ring outcome logging. A
+    handle without ``answer_deadline`` or ``ring_outcome`` (phone-first ``MatrixCall``) works unchanged.
+
+    In eligible-room mode it also tells the transport each call's direction (``ring``, ``rendezvous`` or
+    ``inbound``) and serves the inbound watcher whenever it is idle."""
+
+    assignment_room: str | Collection[str] | None = None
+    inbound: InboundWatcher | None = None
+
+    def __init__(self, *args: Any, assignment_room: str | Collection[str] | None = None,
+                 inbound: InboundWatcher | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.assignment_room = assignment_room
+        self.inbound = inbound
+        self._inbound_members: dict[str, Any] = {}
+
+    async def _run_call(self, rec: CallRecord) -> None:
+        refusal = origin_refusal(rec, self.settings, self.assignment_room)
+        if refusal is not None:
+            logger.warning("matrix-caller: call %s not dialed (%s)", rec.call_id, refusal)
+            self._finish(rec.call_id, "failed", detail=f"origin refused: {refusal}")
+            return
+        expect = getattr(self.transport, "expect_call", None)
+        if self.settings.eligible_rooms and expect is not None:
+            from .transport.matrixrtc import CallContext
+
+            expect(CallContext(rec.call_id, rec.direction, rec.target_room_id,
+                               self._inbound_members.pop(rec.call_id, None)))
+        try:
+            await super()._run_call(rec)
+        finally:
+            if expect is not None:
+                expect(None)
+            live = self._live.get(rec.call_id)
+            outcome = getattr(live.handle, "ring_outcome", "") if live is not None else ""
+            if isinstance(outcome, str) and outcome:
+                logger.info("matrix-caller: call %s ring_outcome=%s", rec.call_id, outcome)
+
+    async def run_once(self) -> str | None:
+        done = await super().run_once()
+        if self.inbound is None:
+            return done
+        if done is not None:
+            self.inbound.reset()
+            return done
+        found = await self.inbound.poll()
+        if found is None:
+            return None
+        rec, member = found
+        self._inbound_members[rec.call_id] = member
+        try:
+            await self._run_call(rec)
+        except Exception:
+            logger.error("matrix-caller: call %s failed inside controller", rec.call_id)
+            self._finish(rec.call_id, "failed", detail="controller error")
+        finally:
+            self.active_grant = None
+            self._live.pop(rec.call_id, None)
+            self._inbound_members.pop(rec.call_id, None)
+            self.inbound.reset()
+        await self._scheduled_notices()
+        return rec.call_id
+
+
+async def build_transport(plan: ServicePlan, store: CallStore) -> tuple[Any, Any]:
+    """The RTC signaling on the bot's own device and Olm store, and the transport. Bot-first swaps only the
+    signaling class (wider sync filter) and adds the store-backed gate; it never adds a second client or store.
+    Nothing is contacted here."""
+    from .transport.matrixrtc import MatrixRTCTransport
+    from .transport.rtc_native import NativeSignaling
+    from .transport.rtc_native_crypto import NativeCryptoDevice
+    from .transport.rtc_ring import RingSignaling
+
+    profile = plan.settings.rtc
+    assert profile is not None  # plan_service refused this
+    crypto = NativeCryptoDevice(dict(plan.record), plan.crypto_dir, profile=profile, cross_signed_self=True)
+    signaling = RingSignaling if plan.ring_first or plan.eligible is not None else NativeSignaling
+    matrix = signaling(profile.origin, plan.record["token"], profile.sfu_url, plan.record["mxid"], plan.assignment,
+                       crypto=crypto)
+    try:
+        gate = ring_gate(store, plan.settings.owner_trial_id) if plan.ring_first else None
+        factory = (lambda call_id: call_ring_gate(store, call_id)) if plan.eligible is not None else None
+        allowed = tuple(room.room_id for room in plan.eligible_rooms) if plan.eligible_rooms else None
+        transport = MatrixRTCTransport(matrix, [plan.peer], ring_gate=gate, ring_gate_factory=factory,
+                                       allowed_rooms=allowed)
+    except BaseException:
+        await matrix.close()
+        raise
+    return matrix, transport
+
+
+def build_service_synthesizer(plan: ServicePlan, local_synth: Any) -> Any:
+    """Select local or ElevenLabs-with-local-fallback TTS for ``plan`` without touching the network."""
+    return build_synthesizer(
+        local_synth,
+        provider=plan.speech_provider,
+        voice_id=plan.speech_voice_id,
+        key_path=plan.binding.home / ELEVENLABS_KEY_REL,
+    )
+
+
+def build_service_stt_factory(plan: ServicePlan, local_factory: Callable[[], Any]) -> Callable[[], Any]:
+    """Select local or ElevenLabs-with-local-fallback post-auth STT for ``plan`` without touching the network."""
+    return build_stt_factory(
+        local_factory,
+        stt_provider=plan.speech_stt_provider,
+        key_path=plan.binding.home / ELEVENLABS_KEY_REL,
+        language_code=plan.speech_language_code or None,
+    )
+
+
+async def run_service(plan: ServicePlan, store: CallStore) -> None:
+    from .bridge import HermesGatewayBridge
+    from .policy import InfoPolicy, default_redactor
+    from .speech.base import PromptPack
+    from .speech.espeak_local import EspeakLocal
+    from .speech.vosk_local import VoskConversation, VoskDigitRecognizer, load_model
+
+    redactor = default_redactor()
+    if redactor is None:
+        raise ConfigError("Hermes host redaction is unavailable; refusing unscrubbed speech")
+
+    settings = plan.settings
+    local_synth = EspeakLocal(plan.speech["espeak_root"])
+    synth = build_service_synthesizer(plan, local_synth)
+    prompts = PromptPack.load(plan.speech["prompt_pack_dir"])
+    model = load_model(plan.speech["vosk_model_dir"])
+    stt_factory = build_service_stt_factory(plan, lambda: VoskConversation(model))
+    allow_oh = getattr(plan.verifier, "allow_oh", False) is True
+    matrix, transport = await build_transport(plan, store)
+    try:
+        # whoami must return the assignment's RTC bot device: the token cannot be the text gateway's session.
+        await matrix.verify_account()
+        watcher = (InboundWatcher(signaling=matrix, store=store, settings=settings, peer=plan.peer,
+                                  room=plan.eligible, rooms=plan.eligible_rooms, home=plan.binding.home)
+                   if plan.eligible is not None and settings.ring.inbound else None)
+        assigned_rooms = ((plan.assignment.room_ids if isinstance(plan.assignment, RoomAssignmentV2)
+                           else plan.assignment.room_id) if plan.eligible is not None else None)
+        controller = ProfileCallController(
+            assignment_room=assigned_rooms, inbound=watcher,
+            store=store, settings=settings, verifier=plan.verifier, transport=transport, prompts=prompts,
+            digit_recognizer_factory=lambda: VoskDigitRecognizer(model, allow_oh=allow_oh),
+            stt_factory=stt_factory, synth=synth,
+            info=InfoPolicy(redactor=redactor, blocked_terms=settings.blocked_terms),
+            bridge=HermesGatewayBridge(home=plan.binding.home))
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(signum, stop.set)
+        await controller.start()  # restart recovery first: no live state or claimed ring survives a restart
+        logger.info("matrix-caller: controller ready (bot_first=%s, same_dm=%s, ring=%s, inbound=%s)", plan.ring_first,
+                    plan.eligible is not None, settings.ring.enabled, watcher is not None)
+        await controller.serve_forever(stop)
+    finally:
+        await transport.close()
+
+
+# ── command line ──────────────────────────────────────────────────────────────────────────────────
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="matrix-caller-controller",
+                                     description="matrix-caller controller for the Hermes default profile")
+    actions = parser.add_subparsers(dest="action", required=True)
+    for name, text in (("run", "serve queued calls for this profile"),
+                       ("check", "offline configuration check; contacts nothing and writes nothing")):
+        action = actions.add_parser(name, help=text)
+        action.add_argument("--ring-first", action="store_true",
+                            help="bot-first ringing; installed owner bundle only, consumes its one-shot ring approval")
+    for name, text in (("authorize-owner-call", "open the bundle's one owner-call window"),
+                       ("authorize-ring", "open the bundle's one-shot ring window")):
+        action = actions.add_parser(name, help=text)
+        action.add_argument("--owner-approved", action="store_true", required=True,
+                            help="only after the owner's explicit approval for exactly this step")
+    release = actions.add_parser("release-fence", help="operator override after checking the typed thread")
+    release.add_argument("--session-id", required=True)
+    return parser
+
+
+def _authorize(action: str, plan: ServicePlan, *, now: Callable[[], float] = time.time) -> float:
+    trial = plan.settings.owner_trial_id
+    if trial is None:
+        raise ConfigError("there is no installed owner bundle to approve")
+    store = CallStore(plan.binding.store_path)
+    if action == "authorize-owner-call":
+        return store.approve_owner_trial(trial, recipient=plan.settings.default_recipient, now=now)
+    if action == "authorize-ring":
+        return store.approve_ring(trial, now=now())
+    raise ConfigError("unknown approval")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    os.umask(0o077)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("livekit").disabled = True
+    try:
+        environ = dict(os.environ)
+        binding = bind_profile(environ)
+        settings = load_profile_settings()
+        if args.action == "release-fence":
+            with exclusive_lock(binding.lock_path, "controller"):
+                released = CallStore(binding.store_path).release_fence(session_id=args.session_id)
+            print(f"Released {released} admission fence entries")
+            return 0
+        ring_first = bool(getattr(args, "ring_first", False)) or args.action == "authorize-ring"
+        plan = plan_service(binding, settings, environ, read_text_env(binding.home, environ), ring_first=ring_first)
+        if args.action == "check":
+            if plan.speech_provider == "elevenlabs" or plan.speech_stt_provider == "elevenlabs":
+                logger.info(
+                    "rtc_speech stage=check provider=%s stt_provider=%s key_status=%s",
+                    plan.speech_provider,
+                    plan.speech_stt_provider,
+                    plan.speech_key_status,
+                )
+            print("CONTROLLER_CHECK_OK (offline: configuration, files and separation only; nothing was contacted)")
+            return 0
+        if args.action in ("authorize-owner-call", "authorize-ring"):
+            expiry = _authorize(args.action, plan)
+            what = "One owner call request" if args.action == "authorize-owner-call" else "One bot-first ring"
+            print(f"{what} is permitted until {datetime.fromtimestamp(expiry, UTC):%H:%M:%S} UTC.")
+            return 0
+        with exclusive_lock(binding.lock_path, "controller"), exclusive_lock(plan.device_lock, "RTC device"):
+            asyncio.run(run_service(plan, CallStore(binding.store_path)))
+        return 0
+    except (ConfigError, TrialApprovalError) as exc:
+        logger.error("matrix-caller controller refused: %s", exc)
+        return 1
+    except Exception as exc:
+        logger.error("matrix-caller controller refused (%s)", type(exc).__name__)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

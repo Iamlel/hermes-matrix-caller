@@ -1,0 +1,22 @@
+# Reference LiveKit server configuration.
+# Copy to infra/livekit.yaml and set rtc.node_ip to your host's private/tailnet IPv4 address
+# (the same address passed to rtc_udp_proxy.py --bind).
+# Generate runtime/rtc/keys.yaml separately (mode 0600, format: "<api_key>: <32+-char-random-secret>").
+
+port: 7880
+key_file: /run/matrix-rtc/keys.yaml
+rtc:
+  tcp_port: 0
+  udp_port: 7882
+  node_ip: 198.51.100.10
+  use_external_ip: false
+  advertise_internal_ip: false
+  use_ice_lite: true
+turn:
+  enabled: false
+room:
+  auto_create: false
+  max_participants: 2
+  empty_timeout: 60
+logging:
+  level: error

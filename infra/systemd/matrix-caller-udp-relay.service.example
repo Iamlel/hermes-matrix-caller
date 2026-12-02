@@ -1,0 +1,27 @@
+# User systemd unit for the LiveKit UDP media relay (infra/rtc_udp_proxy.py).
+# Copy to ~/.config/systemd/user/matrix-caller-udp-relay.service, update paths and --bind IP, then run:
+#   loginctl enable-linger "$USER"
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now matrix-caller-udp-relay.service
+#
+# NOTE: LiveKit audio will NOT flow unless this relay is running (LiveKit binds 127.0.0.1:17882/udp
+# inside Docker and advertises your private/tailnet IP on UDP 7882).
+# NOTE: SO_BINDTODEVICE may require CAP_NET_RAW or running with appropriate privileges depending on kernel/distro.
+
+[Unit]
+Description=hermes-matrix-caller LiveKit UDP media relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/hermes-matrix-caller
+EnvironmentFile=%h/hermes-matrix-caller/infra/.env
+ExecStart=/usr/bin/python3 -B infra/rtc_udp_proxy.py --bind ${MATRIX_CALLER_UDP_BIND} --port ${MATRIX_CALLER_UDP_PORT} --upstream-host ${MATRIX_CALLER_UDP_UPSTREAM_HOST} --upstream-port ${MATRIX_CALLER_UDP_UPSTREAM_PORT}
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

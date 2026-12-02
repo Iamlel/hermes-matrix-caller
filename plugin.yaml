@@ -1,0 +1,51 @@
+name: matrix-caller
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+description: >-
+  Outbound MatrixRTC voice calls to an enrolled recipient, bound to the existing trusted thread that
+  requested them, with a read-only same-thread voice policy. Without an optional verifier every call
+  is refused before any private context opens.
+homepage: https://github.com/Iamlel/hermes-matrix-caller
+license: MIT
+tags: [matrix, voice, calls]
+provides_tools: [call_me_matrix, call_status]
+provides_hooks: [pre_tool_call, pre_llm_call, post_compaction, on_session_reset, on_session_delete]
+python_runtime: external
+config_schema:
+  recipients: {type: dict, description: "Enrolled Matrix user, exact call room and (native mode) a pinned device or the owner's cross-signing master key (owner_master_key, mutually exclusive with device_id)", required: true}
+  default_recipient: {type: str, description: "Recipient name for call_me_matrix", required: true}
+  allowed_origin_platforms: {type: list, default: [matrix], description: "Surfaces allowed to arm a rendezvous"}
+  auth:
+    type: dict
+    description: >-
+      Caller verification. verifier: none (default; every call ends as auth_failed before private
+      context) or mental_math (needs the optional matrix_caller_verifier package; startup fails closed
+      if it is missing or misconfigured). Holds the env variable name for the rule, never the rule.
+  rtc:
+    type: dict
+    description: >-
+      Deployment profile for native room-state calls; required when a recipient uses rtc_mode native,
+      no default. server_name (DNS name in user IDs), origin (https homeserver origin, no path),
+      sfu_url (wss on the same host and port at /livekit/sfu), assignment_file (path relative to the
+      Hermes profile home, no '..').
+  eligible_rooms:
+    type: list
+    description: >-
+      Same-DM calling (optional). Each entry names one DM room_id and enabled (default false);
+      participant_policy owner_and_bot, context_scope origin_room and the require_e2ee,
+      require_invite_only and require_non_federating flags can only be their fixed values. A call
+      attaches only to the enabled DM it was requested from; one or more rooms may be enabled.
+      Absent: the legacy dedicated-media-room behavior is unchanged.
+  ring:
+    type: dict
+    description: >-
+      Durable bot-first ringing and owner-initiated calls in the enabled eligible room, all off by
+      default. enabled, request_ttl_s (30-120), max_per_hour (1-6), max_per_day (1-24),
+      decline_cooldown_s (0-86400), inbound (the owner starts the call and the bot answers after the
+      caller check).
+  voice_policy: {type: dict, description: "Read-only allowlist and blocked categories"}
+  cron_routes: {type: dict, description: "Opt-in Hermes cron job ID to pinned existing thread and enrolled recipient"}
+  limits: {type: dict, description: "Call, reply and dedupe limits"}
+  transport: {type: str, default: matrixrtc, choices: [matrixrtc, loopback]}
+  speech: {type: dict, description: "Local speech runtime paths (relative to the profile home) and optional post-auth provider settings"}

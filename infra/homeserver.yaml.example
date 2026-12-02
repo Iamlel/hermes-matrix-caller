@@ -1,0 +1,40 @@
+# Reference non-federating Synapse configuration (tested with Synapse 1.165).
+# Copy to infra/homeserver.yaml and replace matrix.example.org / 8448 with your values.
+# Generate a signing key into runtime/synapse/data/signing.key before first start (see infra/README.md).
+# Do not commit secrets (macaroon_secret_key, registration_shared_secret, signing.key); keep them in /overrides or /data.
+
+server_name: matrix.example.org
+public_baseurl: https://matrix.example.org:8448/
+serve_server_wellknown: false
+pid_file: /data/homeserver.pid
+signing_key_path: /data/signing.key
+media_store_path: /data/media
+log_config: /etc/matrix-caller/logging.yaml
+report_stats: false
+enable_registration: false
+allow_guest_access: false
+allow_public_rooms_without_auth: false
+allow_public_rooms_over_federation: false
+enable_room_list_search: false
+allow_profile_lookup_over_federation: false
+federation_domain_whitelist: []
+trusted_key_servers: []
+url_preview_enabled: false
+allow_per_room_profiles: false
+user_directory:
+  enabled: false
+
+database:
+  name: sqlite3
+  args:
+    database: /data/homeserver.db
+
+listeners:
+  - port: 8008
+    bind_addresses: [0.0.0.0]
+    type: http
+    tls: false
+    x_forwarded: true
+    resources:
+      - names: [client]
+        compress: false
