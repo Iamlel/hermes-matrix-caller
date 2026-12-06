@@ -614,7 +614,7 @@ class NoBridge:
 def _controller(store, settings, clock, script, sink, *, transport=None):
     short = dataclasses.replace(settings, limits=Limits(ring_timeout_s=0.3, max_call_s=5, reply_timeout_s=2))
     verifier = MentalMathVerifier(load_auth_engine(parse_auth_settings(short.auth_config, transport=short.transport),
-                                                   {"MATRIX_CALLER_AUTH_RULE": "(a * 7 + 3) % 10000"}))
+                                                   {"MATRIX_CALLER_AUTH_RULE": "(a * 7 + 3) % 10000"}.get))
     bridge = NoBridge()
     controller = CallController(
         store=store, settings=short, verifier=verifier, transport=transport or LoopbackTransport(script), prompts=PACK,

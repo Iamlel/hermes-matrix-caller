@@ -34,6 +34,8 @@ FRAME = 1920
 ORIGIN = Origin("sess_split", "agent:main:matrix:group:!thread:example.invalid", "matrix")
 SYNTHETIC_RULE = "(a * 7 + 3) % 10000"  # the same synthetic rule the controller tests use
 RULE_ENV = {"MATRIX_CALLER_AUTH_RULE": SYNTHETIC_RULE}
+#: Explicit test injection at the pure verifier seam (the controller injects Hermes's get_secret instead).
+RULE_LOOKUP = RULE_ENV.get
 
 
 def marker(prefix, text):
@@ -177,7 +179,7 @@ async def test_deny_verifier_touches_nothing_on_the_context():
 @pytest.mark.parametrize("auth", [None, {}, {"verifier": "none"}, {"verifier": "none", "mode": "env"}])
 def test_absent_or_none_verifier_loads_deny(auth):
     settings = load_settings(raw_settings(auth))
-    assert isinstance(load_verifier(settings, RULE_ENV), DenyVerifier)
+    assert isinstance(load_verifier(settings, RULE_LOOKUP), DenyVerifier)
 
 
 # --------------------------------------------------------------------------- #
@@ -187,7 +189,7 @@ def test_mental_math_with_the_package_unimportable_raises_config_error(monkeypat
     settings = load_settings(raw_settings(MENTAL))
     monkeypatch.setitem(sys.modules, "matrix_caller_verifier", None)  # makes the import raise ImportError
     with pytest.raises(ConfigError, match="matrix_caller_verifier"):
-        load_verifier(settings, RULE_ENV)
+        load_verifier(settings, RULE_LOOKUP)
 
 
 class BrokenPackage(importlib.abc.MetaPathFinder, importlib.abc.Loader):
@@ -208,7 +210,7 @@ def test_mental_math_package_that_raises_on_import_is_config_error(monkeypatch):
     monkeypatch.delitem(sys.modules, "matrix_caller_verifier", raising=False)
     monkeypatch.setattr(sys, "meta_path", [BrokenPackage(), *sys.meta_path])
     with pytest.raises(ConfigError, match="RuntimeError") as caught:
-        load_verifier(settings, RULE_ENV)
+        load_verifier(settings, RULE_LOOKUP)
     assert "synthetic-broken-install-detail" not in str(caught.value)
 
 
@@ -220,7 +222,7 @@ def test_mental_math_loader_crash_is_config_error_without_echoing(monkeypatch):
 
     monkeypatch.setattr(matrix_caller_verifier, "load", boom)
     with pytest.raises(ConfigError) as caught:
-        load_verifier(load_settings(raw_settings(MENTAL)), RULE_ENV)
+        load_verifier(load_settings(raw_settings(MENTAL)), RULE_LOOKUP)
     assert "synthetic-internal-detail" not in str(caught.value)
 
 
@@ -232,13 +234,13 @@ def test_mental_math_loader_returning_garbage_is_config_error(monkeypatch):
                 SimpleNamespace(name="other", demo=False, verify=lambda ctx: None)):
         monkeypatch.setattr(matrix_caller_verifier, "load", lambda *a, _bad=bad, **k: _bad)
         with pytest.raises(ConfigError):
-            load_verifier(load_settings(raw_settings(MENTAL)), RULE_ENV)
+            load_verifier(load_settings(raw_settings(MENTAL)), RULE_LOOKUP)
 
 
 def test_mental_math_loads_with_a_valid_synthetic_rule():
     from matrix_caller_verifier.mental_math import MentalMathVerifier
 
-    verifier = load_verifier(load_settings(raw_settings(MENTAL)), RULE_ENV)
+    verifier = load_verifier(load_settings(raw_settings(MENTAL)), RULE_LOOKUP)
     assert isinstance(verifier, MentalMathVerifier)
     assert (verifier.name, verifier.demo) == ("mental_math", False)
     assert "a * 7" not in repr(verifier) and "10000" not in repr(verifier)
@@ -248,7 +250,7 @@ def test_mental_math_loads_with_a_valid_synthetic_rule():
                                  {"OTHER": SYNTHETIC_RULE}])
 def test_mental_math_without_a_usable_rule_raises_config_error(env):
     with pytest.raises(ConfigError) as caught:
-        load_verifier(load_settings(raw_settings(MENTAL)), env)
+        load_verifier(load_settings(raw_settings(MENTAL)), env.get)
     assert SYNTHETIC_RULE not in str(caught.value)
 
 
@@ -259,7 +261,7 @@ def test_unknown_verifier_name_raises_config_error(name):
     # Settings built some other way are still checked by the loader itself.
     settings = dataclasses.replace(load_settings(raw_settings()), auth_config={"verifier": name})
     with pytest.raises(ConfigError, match="auth.verifier"):
-        load_verifier(settings, RULE_ENV)
+        load_verifier(settings, RULE_LOOKUP)
 
 
 def test_non_mapping_auth_raises_config_error():
@@ -267,7 +269,7 @@ def test_non_mapping_auth_raises_config_error():
         load_settings(raw_settings(["verifier", "none"]))
     settings = dataclasses.replace(load_settings(raw_settings()), auth_config="mental_math")
     with pytest.raises(ConfigError):
-        load_verifier(settings, RULE_ENV)
+        load_verifier(settings, RULE_LOOKUP)
 
 
 def test_core_config_rejects_a_pasted_rule_whatever_the_verifier():
@@ -298,7 +300,7 @@ def test_mental_math_keys_without_a_verifier_warn_and_still_deny(caplog):
         settings = load_settings(raw_settings({"mode": "env", "inputs": {"a": 4}}))
     warnings = [r.getMessage() for r in caplog.records if r.name == "matrix_caller.config"]
     assert len(warnings) == 1 and "auth.verifier" in warnings[0]
-    assert isinstance(load_verifier(settings, RULE_ENV), DenyVerifier)
+    assert isinstance(load_verifier(settings, RULE_LOOKUP), DenyVerifier)
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="matrix_caller.config"):
         load_settings(raw_settings(MENTAL))
@@ -316,7 +318,7 @@ def test_shipped_auth_config_is_read_only_and_defaults_to_fail_closed_none():
     mental = load_settings(raw_settings(MENTAL))
     assert mental.auth_config["verifier"] == "mental_math"
     assert isinstance(mental.auth_config, MappingProxyType)
-    assert isinstance(load_verifier(settings, RULE_ENV), DenyVerifier)
+    assert isinstance(load_verifier(settings, RULE_LOOKUP), DenyVerifier)
 
 
 def test_core_settings_keep_a_read_only_copy_of_the_raw_auth_section():
@@ -626,7 +628,7 @@ async def test_full_mental_math_call_logs_no_challenge_or_answer_digits(store, m
     monkeypatch.setattr(verifier_auth, "secrets", SimpleNamespace(randbelow=lambda bound: value,
                                                                   token_hex=real_secrets.token_hex))
     expected = f"{(value * 7 + 3) % 10000:04d}"
-    verifier = load_verifier(load_settings(raw_settings(MENTAL)), RULE_ENV)
+    verifier = load_verifier(load_settings(raw_settings(MENTAL)), RULE_LOOKUP)
 
     async def say_after_challenge(p, start, text):
         index = await wait_heard(p, "CLIP:digit_", after=start)
@@ -701,7 +703,7 @@ def test_demo_verifier_is_refused_off_loopback(store, verifier):
 
 def test_demo_mental_math_loads_on_loopback_only(store):
     demo = load_settings(raw_settings({"verifier": "mental_math", "mode": "demo", "inputs": {"a": 4}}))
-    verifier = load_verifier(demo, {})
+    verifier = load_verifier(demo, {}.get)
     assert verifier.demo is True
     CallController(store=store, settings=demo, verifier=verifier, transport=LoopbackTransport(answer_and_wait),
                    prompts=PACK, digit_recognizer_factory=None, stt_factory=None, synth=None, info=None, bridge=None)
@@ -709,7 +711,7 @@ def test_demo_mental_math_loads_on_loopback_only(store):
         CallController(store=store, settings=demo, verifier=verifier, transport=RealishTransport(), prompts=PACK,
                        digit_recognizer_factory=None, stt_factory=None, synth=None, info=None, bridge=None)
     with pytest.raises(ConfigError, match="demo"):
-        load_verifier(dataclasses.replace(demo, transport="matrixrtc"), {})
+        load_verifier(dataclasses.replace(demo, transport="matrixrtc"), {}.get)
     with pytest.raises(ConfigError, match="demo"):
         load_settings(raw_settings({"verifier": "mental_math", "mode": "demo"}, transport="matrixrtc"))
 
@@ -720,7 +722,7 @@ def test_published_demo_rule_cannot_protect_a_real_call():
     settings = load_settings(raw_settings({"verifier": "mental_math", "mode": "env", "inputs": {"a": 4}},
                                           transport="matrixrtc"))
     with pytest.raises(ConfigError, match="demonstration"):
-        load_verifier(settings, {"MATRIX_CALLER_AUTH_RULE": DEMO_RULE})
+        load_verifier(settings, {"MATRIX_CALLER_AUTH_RULE": DEMO_RULE}.get)
 
 
 def test_verifier_object_must_be_callable(store):
@@ -787,8 +789,8 @@ def test_example_config_loads_through_load_settings():
     assert isinstance(settings.rtc, RtcProfile) and settings.rtc.server_name == "example.org"
     assert settings.auth_config["verifier"] == "mental_math" and "rule" not in settings.auth_config
     with pytest.raises(ConfigError, match="not set"):
-        load_verifier(settings, {})
-    verifier = load_verifier(settings, {settings.auth_config["rule_env"]: "3*a+b+7"})  # synthetic (test_mental_qa)
+        load_verifier(settings, {}.get)
+    verifier = load_verifier(settings, {settings.auth_config["rule_env"]: "3*a+b+7"}.get)  # synthetic (test_mental_qa)
     assert verifier.name == "mental_math" and verifier.demo is False
 
 

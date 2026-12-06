@@ -9,7 +9,7 @@ Install the package with its optional test/runtime dependencies in a virtual env
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-pip install -e ".[native,elevenlabs,vosk]" pytest pytest-asyncio pyyaml cryptography unpaddedbase64 python-dotenv
+pip install -e ".[native,elevenlabs,vosk]" pytest pytest-asyncio pyyaml cryptography unpaddedbase64
 pytest
 ```
 

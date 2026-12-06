@@ -21,6 +21,7 @@ from matrix_caller.speech.base import PromptPack
 from matrix_caller.store import CallRecord, CallStore, Origin, TrialApprovalError
 from matrix_caller.transport.base import CallHandle
 from matrix_caller.verifier import DenyVerifier
+from secret_route_support import secret_route  # noqa: F401  (opt-in pytest fixture)
 from test_b1_transport import FakeSignaling, join
 
 MASTER = b64key()
@@ -65,10 +66,15 @@ def binding_for(home):
 ENVIRON = {RULE_ENV: RULE}
 
 
-def make_plan(home, raw=None, text_env=None, ring_first=False):
+def make_plan(home, raw=None, text_env=None, ring_first=False, *, secret_route=None):
+    """``secret_route`` (the opt-in fixture) delivers the synthetic rule through Hermes's scoped helper or, genuinely
+    standalone, the explicit controller environment; without it the plain mapping is passed as before."""
     settings = load_settings(raw_settings() if raw is None else raw)
-    return service.plan_service(binding_for(home), settings, ENVIRON, TEXT_ENV if text_env is None else text_env,
-                                ring_first=ring_first)
+    text = TEXT_ENV if text_env is None else text_env
+    if secret_route is None:
+        return service.plan_service(binding_for(home), settings, ENVIRON, text, ring_first=ring_first)
+    with secret_route.secrets(ENVIRON) as environ:
+        return service.plan_service(binding_for(home), settings, environ, text, ring_first=ring_first)
 
 
 # ── text separation ──────────────────────────────────────────────────────────────────────────────────────
@@ -108,14 +114,14 @@ def test_the_typed_room_may_list_other_rooms_but_must_contain_the_dm():
 # ── plan and native_bot ──────────────────────────────────────────────────────────────────────────────────
 
 
-def test_plan_serves_one_enabled_dm_from_the_ring_settings_without_ring_first(home):
-    plan = make_plan(home)
+def test_plan_serves_one_enabled_dm_from_the_ring_settings_without_ring_first(home, secret_route):
+    plan = make_plan(home, secret_route=secret_route)
     assert plan.eligible.room_id == ROOM_V12 and plan.durable_ring and not plan.ring_first
     assert plan.assignment.version == 2 and plan.assignment.owner_master_key == MASTER
     assert plan.peer.owner_master_key == MASTER and plan.peer.device_id == ""
     assert (plan.record["mxid"], plan.record["device"]) == (BOT, BOT_DEVICE)
     assert RTC_TOKEN not in repr(plan)
-    rendezvous_only = make_plan(home, raw_settings(ring={}))
+    rendezvous_only = make_plan(home, raw_settings(ring={}), secret_route=secret_route)
     assert rendezvous_only.eligible is not None and not rendezvous_only.durable_ring
 
 
@@ -138,22 +144,23 @@ def test_plan_refuses_zero_or_several_enabled_rooms_and_the_legacy_bundle_flags(
         make_plan(home, other)
 
 
-def test_legacy_plan_is_unchanged_without_eligible_rooms(home):
+def test_legacy_plan_is_unchanged_without_eligible_rooms(home, secret_route):
     write_json(home / "rtc-native" / "room.json", room_v1(room="!media:example.org", owner_device="PHONE"))
     raw = raw_settings(master=False)
     del raw["eligible_rooms"], raw["ring"]
     raw["recipients"]["owner"]["room_id"] = "!media:example.org"
     raw["owner_trial_id"] = "a" * 32
     text = {**TEXT_ENV, "MATRIX_ALLOWED_ROOMS": "!typed:example.org", "MATRIX_CALL_MEDIA_ROOMS": "!media:example.org"}
-    plan = make_plan(home, raw, text, ring_first=True)
+    plan = make_plan(home, raw, text, ring_first=True, secret_route=secret_route)
     assert plan.eligible is None and not plan.durable_ring and dict(plan.assignment.devices) == {OWNER: "PHONE", BOT: BOT_DEVICE}
     with pytest.raises(ConfigError, match="media room, never a typed"):
-        make_plan(home, raw, {**text, "MATRIX_ALLOWED_ROOMS": "!media:example.org"}, ring_first=True)  # DM == typed is only for eligible mode
+        make_plan(home, raw, {**text, "MATRIX_ALLOWED_ROOMS": "!media:example.org"}, ring_first=True,
+                  secret_route=secret_route)  # DM == typed is only for eligible mode
 
 
-def test_v1_assignment_works_for_a_pinned_device_dm(home):
+def test_v1_assignment_works_for_a_pinned_device_dm(home, secret_route):
     write_json(home / "rtc-native" / "room.json", room_v1(owner_device="PHONE"))
-    plan = make_plan(home, raw_settings(master=False))
+    plan = make_plan(home, raw_settings(master=False), secret_route=secret_route)
     assert plan.eligible is not None and plan.assignment.devices[OWNER] == "PHONE"
 
 
@@ -183,20 +190,22 @@ def test_a_v2_assignment_cannot_serve_a_pinned_device_owner_and_v1_not_a_master_
         make_plan(home)
 
 
-def test_the_rtc_bot_may_not_reuse_the_text_gateways_token_or_device(home):
-    with pytest.raises(ConfigError, match="own device session"):
-        make_plan(home, text_env={**TEXT_ENV, "MATRIX_ACCESS_TOKEN": RTC_TOKEN})
+def test_the_rtc_bot_may_not_reuse_the_text_gateways_device(home):
+    # The text gateway's token is never looked up (catalog rule 11); a distinct, well-formed device is required, and
+    # run's whoami check binds the RTC token to the assignment's bot device.
     with pytest.raises(ConfigError, match="own device session"):
         make_plan(home, text_env={**TEXT_ENV, "MATRIX_DEVICE_ID": BOT_DEVICE})
     with pytest.raises(ConfigError, match="cannot prove"):
-        make_plan(home, text_env={k: v for k, v in TEXT_ENV.items() if k not in ("MATRIX_ACCESS_TOKEN", "MATRIX_DEVICE_ID")})
+        make_plan(home, text_env={k: v for k, v in TEXT_ENV.items() if k != "MATRIX_DEVICE_ID"})
+    with pytest.raises(ConfigError, match="cannot prove"):
+        make_plan(home, text_env={**TEXT_ENV, "MATRIX_DEVICE_ID": f"{BOT_DEVICE} "})
 
 
-async def test_build_transport_wires_durable_rings_and_cross_signed_signaling(home, tmp_path):
+async def test_build_transport_wires_durable_rings_and_cross_signed_signaling(home, tmp_path, secret_route):
     from matrix_caller.transport.rtc_ring import RingSignaling
 
     store = CallStore(tmp_path / "calls.db")
-    matrix, transport = await service.build_transport(make_plan(home), store)
+    matrix, transport = await service.build_transport(make_plan(home, secret_route=secret_route), store)
     try:
         assert type(matrix) is RingSignaling and matrix.cross_signed_owner and matrix.device == BOT_DEVICE
         assert transport._ring_gate is None and transport._ring_gate_factory is not None
@@ -204,7 +213,7 @@ async def test_build_transport_wires_durable_rings_and_cross_signed_signaling(ho
     finally:
         await transport.close()
     assert store.ring_approval("a" * 32) is None
-    plan = make_plan(home, raw_settings(ring={}))
+    plan = make_plan(home, raw_settings(ring={}), secret_route=secret_route)
     matrix, transport = await service.build_transport(plan, store)
     try:
         assert transport._ring_gate_factory is not None  # rendezvous still dispatches per call
@@ -833,7 +842,7 @@ def test_run_serves_ring_rendezvous_and_inbound_without_ring_first(home, monkeyp
     binding = binding_for(home)
     monkeypatch.setattr(service, "bind_profile", lambda environ: binding)
     monkeypatch.setattr(service, "load_profile_settings", lambda: load_settings(raw_settings()))
-    monkeypatch.setattr(service, "read_text_env", lambda profile_home, environ: dict(TEXT_ENV))
+    monkeypatch.setattr(service, "read_text_settings", lambda environ: dict(TEXT_ENV))
     monkeypatch.setenv(RULE_ENV, RULE)
     ran = []
 
@@ -855,7 +864,7 @@ def test_controller_parser_keeps_the_legacy_flags():
     assert parser.parse_args(["run", "--ring-first"]).ring_first is True
 
 
-def test_room_v12_with_dash_and_underscore_end_to_end_plan_and_plugin(home, tmp_path, monkeypatch):
+def test_room_v12_with_dash_and_underscore_end_to_end_plan_and_plugin(home, tmp_path, monkeypatch, secret_route):
     assert "-" in ROOM_V12_DASH_UNDER and "_" in ROOM_V12_DASH_UNDER and ":" not in ROOM_V12_DASH_UNDER
     write_json(home / "rtc-native" / "room.json", room_v2(room=ROOM_V12_DASH_UNDER, master=MASTER))
     raw = raw_settings(
@@ -863,7 +872,7 @@ def test_room_v12_with_dash_and_underscore_end_to_end_plan_and_plugin(home, tmp_
                               "rtc_mode": "native"}},
         eligible_rooms=[{"room_id": ROOM_V12_DASH_UNDER, "enabled": True}],
     )
-    plan = make_plan(home, raw, {**TEXT_ENV, "MATRIX_ALLOWED_ROOMS": ROOM_V12_DASH_UNDER})
+    plan = make_plan(home, raw, {**TEXT_ENV, "MATRIX_ALLOWED_ROOMS": ROOM_V12_DASH_UNDER}, secret_route=secret_route)
     assert plan.eligible.room_id == ROOM_V12_DASH_UNDER and plan.assignment.room_id == ROOM_V12_DASH_UNDER
     caller, store = make_plugin(tmp_path / "dash", monkeypatch, route=dm_key(ROOM_V12_DASH_UNDER, EVENT_V3), raw=raw)
     result = request(caller)

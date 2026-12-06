@@ -22,7 +22,8 @@ from .config import VERIFIERS, ConfigError
 if TYPE_CHECKING:
     from .config import Settings
 
-__all__ = ["VERIFIERS", "CallerVerifier", "ConfigError", "DenyVerifier", "Grant", "VerifyContext", "load_verifier"]
+__all__ = ["VERIFIERS", "CallerVerifier", "ConfigError", "DenyVerifier", "Grant", "RuleLookup", "VerifyContext",
+           "load_verifier"]
 
 
 @dataclass
@@ -97,8 +98,16 @@ class DenyVerifier:
         return None
 
 
-def load_verifier(settings: Settings, env: Mapping[str, str]) -> CallerVerifier:
-    """Select the verifier named by ``auth.verifier``. Errors name the defect class only, never a rule."""
+#: Resolves one named secret (the caller-check rule named by ``auth.rule_env``): its text, or ``None`` when unset.
+#: May raise to refuse. Injected by the controller (``matrix_caller.service.auth_rule_lookup``); never a mapping.
+RuleLookup = Callable[[str], "str | None"]
+
+
+def load_verifier(settings: Settings, rule_lookup: RuleLookup) -> CallerVerifier:
+    """Select the verifier named by ``auth.verifier``. Errors name the defect class only, never a rule.
+
+    ``rule_lookup`` is handed unchanged to the verifier package, which asks it once for ``auth.rule_env`` (never in
+    demo mode); ``auth.verifier: none`` never calls it."""
     auth = settings.auth_config
     if not isinstance(auth, Mapping):
         raise ConfigError("auth must be a mapping")
@@ -115,7 +124,7 @@ def load_verifier(settings: Settings, env: Mapping[str, str]) -> CallerVerifier:
     except Exception as exc:  # a broken install fails closed too, naming only the exception type
         raise ConfigError(f"auth.verifier 'mental_math' package failed to import ({type(exc).__name__})") from None
     try:
-        verifier = matrix_caller_verifier.load(auth, env, transport=settings.transport)
+        verifier = matrix_caller_verifier.load(auth, rule_lookup, transport=settings.transport)
     except ConfigError:
         raise
     except Exception as exc:

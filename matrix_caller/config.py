@@ -2,8 +2,9 @@
 
 Only non-secret behavior lives in config.yaml. Core keeps the ``auth`` section as a raw mapping and reads only
 ``auth.verifier``; the optional verifier package parses the rest when ``matrix_caller.verifier.load_verifier``
-selects it. A real challenge rule is read from an environment variable (the profile ``.env`` / secret store) by
-the controller; the gateway-side plugin never loads it. ``auth.rule`` is rejected outright so a rule cannot be
+selects it. A real challenge rule is the private secret named by ``auth.rule_env``, resolved by the controller
+through Hermes's ``get_secret`` (its explicitly supplied environment only when Hermes is genuinely absent; see
+``matrix_caller.service.auth_rule_lookup``); the gateway-side plugin never loads it. ``auth.rule`` is rejected outright so a rule cannot be
 pasted into config.yaml by mistake.
 """
 

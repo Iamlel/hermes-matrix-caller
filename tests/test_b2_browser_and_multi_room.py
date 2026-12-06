@@ -42,6 +42,7 @@ from matrix_caller.transport.matrixrtc import CallContext, MatrixRTCTransport
 from matrix_caller.transport.rtc_native import NativeSignaling
 from matrix_caller.transport.rtc_ring import RingSignaling
 from matrix_caller.transport.rtc_signaling import Membership, SignalingError
+from secret_route_support import secret_route  # noqa: F401  (opt-in pytest fixture)
 
 TOKEN_BOT = "bot-token-synthetic"
 TOKEN_OWNER = "owner-token-synthetic"
@@ -1040,7 +1041,7 @@ def _raw_multi(master, rooms=(ROOM_A, ROOM_B)):
     }
 
 
-def test_multi_room_plan_service_bound_origin_plugin_and_origin_refusal(tmp_path, monkeypatch):
+def test_multi_room_plan_service_bound_origin_plugin_and_origin_refusal(tmp_path, monkeypatch, secret_route):
     master = b64key()
     home = _make_home(tmp_path, master, rooms=(ROOM_A, ROOM_B))
     binding = service.ProfileBinding(home, home / "plugins" / "matrix-caller")
@@ -1052,21 +1053,21 @@ def test_multi_room_plan_service_bound_origin_plugin_and_origin_refusal(tmp_path
         "MATRIX_ALLOWED_USERS": OWNER,
         "MATRIX_E2EE_MODE": "required",
     }
-    env = {"TEST_CALLER_RULE": "(a * 7 + 3) % 10000"}
+    # Synthetic test-only rule, delivered through Hermes's scoped helper or, genuinely standalone, the environment.
+    with secret_route.secrets({"TEST_CALLER_RULE": "(a * 7 + 3) % 10000"}) as env:
+        plan = service.plan_service(binding, settings, env, text_env)
+        assert plan.eligible.room_id == ROOM_A
+        assert tuple(r.room_id for r in plan.eligible_rooms) == (ROOM_A, ROOM_B)
+        assert plan.assignment.version == 3 and plan.assignment.room_ids == (ROOM_A, ROOM_B)
 
-    plan = service.plan_service(binding, settings, env, text_env)
-    assert plan.eligible.room_id == ROOM_A
-    assert tuple(r.room_id for r in plan.eligible_rooms) == (ROOM_A, ROOM_B)
-    assert plan.assignment.version == 3 and plan.assignment.room_ids == (ROOM_A, ROOM_B)
+        # Missing second room from MATRIX_ALLOWED_ROOMS fails closed.
+        with pytest.raises(ConfigError, match="typed rooms"):
+            service.plan_service(binding, settings, env, {**text_env, "MATRIX_ALLOWED_ROOMS": ROOM_A})
 
-    # Missing second room from MATRIX_ALLOWED_ROOMS fails closed.
-    with pytest.raises(ConfigError, match="typed rooms"):
-        service.plan_service(binding, settings, env, {**text_env, "MATRIX_ALLOWED_ROOMS": ROOM_A})
-
-    # Missing second room from room.json fails closed.
-    write_json(home / "rtc-native" / "room.json", room_v2(room=ROOM_A, master=master))
-    with pytest.raises(ConfigError, match="master key and room"):
-        service.plan_service(binding, settings, env, text_env)
+        # Missing second room from room.json fails closed.
+        write_json(home / "rtc-native" / "room.json", room_v2(room=ROOM_A, master=master))
+        with pytest.raises(ConfigError, match="master key and room"):
+            service.plan_service(binding, settings, env, text_env)
 
     # bound_origin resolves both Room A and Room B with distinct fingerprints, and rejects Room C.
     recipient = settings.recipients["owner"]

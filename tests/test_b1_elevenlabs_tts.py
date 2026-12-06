@@ -17,16 +17,12 @@ from matrix_caller import service
 from matrix_caller.config import ConfigError, load_settings
 from matrix_caller.speech.elevenlabs import ElevenLabsError, ElevenLabsRealtimeSTT, ElevenLabsStreamTTS
 from matrix_caller.speech.fallback import (
-    ELEVENLABS_KEY_REL,
-    MAX_KEY_BYTES,
+    ELEVENLABS_KEY_ENV,
     CloudFallbackSTT,
     CloudFallbackTTS,
-    KeyFileError,
     build_stt_factory,
     build_synthesizer,
-    check_elevenlabs_key_file,
     collect_pcm,
-    read_private_key,
     valid_elevenlabs_key,
     valid_voice_id,
 )
@@ -57,6 +53,8 @@ RTC = {
 VOICE_ID = "VoiceId_Example123"
 SYNTHETIC_KEY = "sk_synthetic_test_key_0123456789abcd"
 SYNTHETIC_HEX_KEY = "0123456789abcdef0123456789abcdef"
+#: The old plugin-owned key file, no longer read: tests plant a valid key there only to prove it is ignored.
+OLD_KEY_FILE = Path("speech") / "elevenlabs-key"
 
 PROMPT = "synthetic-spoken-sentinel"
 PRIMARY_CHUNKS = (b"\x01\x00", b"\x02\x00")
@@ -186,6 +184,34 @@ def home(tmp_path: Path) -> Path:
     return root.resolve()
 
 
+@pytest.fixture(autouse=True)
+def no_ambient_elevenlabs_key(monkeypatch):
+    """Keys reach these tests only through the injected secret route; an operator's real key never leaks in."""
+    monkeypatch.delenv(ELEVENLABS_KEY_ENV, raising=False)
+
+
+def _hermes_absent(monkeypatch) -> None:
+    """A strictly standalone controller: Hermes's ``agent`` package is genuinely not importable."""
+    monkeypatch.setitem(sys.modules, "agent", None)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", None)
+
+
+def _route(value):
+    """An in-memory stand-in for Hermes's ``get_secret``: the host scope holds the caller-check rule (which, with
+    Hermes present, comes only through ``get_secret``) and ``value`` for the ElevenLabs key; no other name is ever
+    requested."""
+
+    def get_secret(name: str, default=None):
+        if name == RULE_ENV:
+            return RULE
+        assert name == ELEVENLABS_KEY_ENV, "only the rule and the ElevenLabs key are ever requested"
+        if isinstance(value, BaseException):
+            raise value
+        return default if value is None else value
+
+    return get_secret
+
+
 @pytest.fixture
 def keep_umask():
     previous = service.os.umask(0o022)
@@ -202,31 +228,31 @@ def _binding_for(home: Path) -> service.ProfileBinding:
     )
 
 
-def _make_plan(home: Path, *, speech_overrides: dict[str, str] | None = None) -> service.ServicePlan:
+def _make_plan(home: Path, *, speech_overrides: dict[str, str] | None = None, key=None) -> service.ServicePlan:
     settings = load_settings(_raw_settings(speech_overrides=speech_overrides))
-    return service.plan_service(_binding_for(home), settings, ENVIRON, TEXT_ENV, ring_first=False)
+    return service.plan_service(_binding_for(home), settings, ENVIRON, TEXT_ENV, ring_first=False,
+                                secret_getter=_route(key))
 
 
 # ── 1. ElevenLabs valid TTS configuration builds CloudFallbackTTS without leaking secrets ──────────
 
 
-@pytest.mark.parametrize("raw_key", [SYNTHETIC_KEY, f"{SYNTHETIC_KEY}\n", f"{SYNTHETIC_HEX_KEY}\r\n"])
-def test_elevenlabs_valid_key_builds_cloud_fallback_without_leaking_key(home: Path, caplog, raw_key: str):
-    key_value = raw_key.strip()
-    _write_private(home / ELEVENLABS_KEY_REL, raw_key, mode=0o600)
+@pytest.mark.parametrize("key_value", [SYNTHETIC_KEY, SYNTHETIC_HEX_KEY])
+def test_elevenlabs_valid_key_builds_cloud_fallback_without_leaking_key(home: Path, caplog, key_value: str):
     local_synth = FakeSynthesizer((LOCAL_PCM,), sample_rate=22_050)
 
     with caplog.at_level(logging.DEBUG):
-        plan = _make_plan(home, speech_overrides={"provider": "elevenlabs", "voice_id": VOICE_ID})
+        plan = _make_plan(home, speech_overrides={"provider": "elevenlabs", "voice_id": VOICE_ID}, key=key_value)
         synth = service.build_service_synthesizer(plan, local_synth)
 
     assert set(plan.speech) == set(service.SPEECH_DIRS)
     assert plan.speech_provider == "elevenlabs"
     assert plan.speech_stt_provider == "local"
     assert plan.speech_voice_id == VOICE_ID
-    assert plan.speech_key_status == "ok"
+    assert (plan.speech_key_status, plan.speech_key_source) == ("ok", "hermes_secret")
     assert isinstance(synth, CloudFallbackTTS)
     assert isinstance(synth._primary, ElevenLabsStreamTTS)
+    assert synth._primary._key == key_value
     assert synth._local is local_synth
     assert repr(synth) == "CloudFallbackTTS()"
     assert key_value not in repr(plan)
@@ -276,12 +302,12 @@ def test_invalid_speech_provider_or_voice_id_raises_config_error(home: Path, spe
         _make_plan(home, speech_overrides=speech_overrides)
 
 
-def test_builders_reject_unsupported_providers(tmp_path: Path):
+def test_builders_reject_unsupported_providers():
     local_synth = FakeSynthesizer((LOCAL_PCM,), sample_rate=22_050)
     with pytest.raises(ValueError, match="unsupported speech provider"):
-        build_synthesizer(local_synth, provider="other", voice_id=VOICE_ID, key_path=tmp_path / "key")
+        build_synthesizer(local_synth, provider="other", voice_id=VOICE_ID, key_loader=lambda: SYNTHETIC_KEY)
     with pytest.raises(ValueError, match="unsupported speech stt_provider"):
-        build_stt_factory(lambda: FakeRecognizer(), stt_provider="other", key_path=tmp_path / "key")
+        build_stt_factory(lambda: FakeRecognizer(), stt_provider="other", key_loader=lambda: SYNTHETIC_KEY)
 
 
 def test_validators_accept_and_reject_expected_formats():
@@ -294,81 +320,43 @@ def test_validators_accept_and_reject_expected_formats():
         assert not valid_elevenlabs_key(bad)
 
 
-# ── 3. Bad key files fail open to local TTS & STT with fixed reason codes and no secret leaks ──────
+# ── 3. Missing, bad, or refused keys fail open to local TTS & STT with fixed reasons and no secret leaks ───
 
 
-def _prepare_missing(home: Path) -> str:
-    return "sentinel-not-present"
-
-
-def _prepare_symlink(home: Path) -> str:
-    secret = "sk_symlink_secret_sentinel_0123456789"
-    target = _write_private(home / "speech" / "real-key", secret + "\n", mode=0o600)
-    (home / ELEVENLABS_KEY_REL).symlink_to(target)
-    return secret
-
-
-def _prepare_mode_0644(home: Path) -> str:
-    secret = "sk_mode644_secret_sentinel_0123456789"
-    _write_private(home / ELEVENLABS_KEY_REL, secret + "\n", mode=0o644)
-    return secret
-
-
-def _prepare_multiline(home: Path) -> str:
-    secret = "sk_multiline_secret_sentinel_0123456789"
-    _write_private(home / ELEVENLABS_KEY_REL, f"{secret}\nsk_second_line_0123456789\n", mode=0o600)
-    return secret
-
-
-def _prepare_garbage(home: Path) -> str:
-    secret = "garbage with spaces & quotes 'secret-sentinel'!"
-    _write_private(home / ELEVENLABS_KEY_REL, secret + "\n", mode=0o600)
-    return secret
-
-
-def _prepare_directory(home: Path) -> str:
-    (home / ELEVENLABS_KEY_REL).mkdir(parents=True)
-    return "directory-sentinel"
-
-
-def _prepare_oversized(home: Path) -> str:
-    secret = "sk_oversized_secret_" + ("x" * (MAX_KEY_BYTES + 20))
-    _write_private(home / ELEVENLABS_KEY_REL, secret, mode=0o600)
-    return secret
+class _RefusedLookup(RuntimeError):
+    pass
 
 
 @pytest.mark.parametrize(
-    "setup_fn, expected_reason",
+    "route_value, expected_reason",
     [
-        (_prepare_missing, "key_missing_or_symlink"),
-        (_prepare_symlink, "key_missing_or_symlink"),
-        (_prepare_mode_0644, "key_permissions"),
-        (_prepare_multiline, "key_malformed"),
-        (_prepare_garbage, "key_malformed"),
-        (_prepare_directory, "key_not_regular"),
-        (_prepare_oversized, "key_too_large"),
+        (None, "key_missing"),
+        ("", "key_missing"),
+        ("sk_multiline_secret_sentinel_0123456789\nsk_second_line_0123456789", "key_malformed"),
+        ("garbage with spaces & quotes 'secret-sentinel'!", "key_malformed"),
+        ("sk_oversized_secret_" + "x" * 300, "key_malformed"),
+        (b"sk_bytes_secret_sentinel_0123456789", "key_malformed"),
+        (_RefusedLookup("refused sk_refused_secret_sentinel_0123"), "key_unavailable"),
     ],
-    ids=["missing", "symlink", "mode-0644", "multiline", "garbage", "directory", "oversized"],
+    ids=["missing", "empty", "multiline", "garbage", "oversized", "not-a-string", "refused"],
 )
-def test_bad_key_file_fails_open_for_tts_and_stt_with_fixed_reason_and_no_secret_leak(
-    home: Path, caplog, setup_fn, expected_reason: str
+def test_bad_or_missing_key_fails_open_for_tts_and_stt_with_fixed_reason_and_no_secret_leak(
+    home: Path, caplog, route_value, expected_reason: str
 ):
-    secret = setup_fn(home)
-    key_path = home / ELEVENLABS_KEY_REL
+    # A valid key in the old key file must never rescue a missing or bad routed key.
+    _write_private(home / OLD_KEY_FILE, SYNTHETIC_KEY + "\n", mode=0o600)
+    if isinstance(route_value, bytes):
+        secret = route_value.decode()
+    else:
+        secret = str(route_value) if route_value else "sentinel-not-present"
     local_synth = FakeSynthesizer((LOCAL_PCM,), sample_rate=22_050)
     local_stt = FakeRecognizer()
-
-    with pytest.raises(KeyFileError) as exc_info:
-        read_private_key(key_path)
-    assert exc_info.value.reason == expected_reason
-    assert secret not in str(exc_info.value)
-
-    assert check_elevenlabs_key_file(key_path) == (False, expected_reason)
 
     with caplog.at_level(logging.INFO, logger="matrix_caller.speech.fallback"):
         plan = _make_plan(
             home,
             speech_overrides={"provider": "elevenlabs", "stt_provider": "elevenlabs", "voice_id": VOICE_ID},
+            key=route_value,
         )
         synth = service.build_service_synthesizer(plan, local_synth)
         stt = service.build_service_stt_factory(plan, lambda: local_stt)()
@@ -382,6 +370,7 @@ def test_bad_key_file_fails_open_for_tts_and_stt_with_fixed_reason_and_no_secret
     assert secret not in repr(plan)
     assert secret not in repr(synth)
     assert secret not in repr(stt)
+    assert SYNTHETIC_KEY not in caplog.text and SYNTHETIC_KEY not in repr(plan)
 
 
 # ── 4. Cloud TTS failures discard partial audio and fall back to resampled local audio ─────────────
@@ -469,12 +458,12 @@ async def test_cloud_fallback_tts_propagates_cancellation_without_speaking():
 
 
 def test_elevenlabs_stt_independent_of_tts_builds_cloud_fallback_without_leaking_key(home: Path, caplog):
-    _write_private(home / ELEVENLABS_KEY_REL, SYNTHETIC_KEY + "\n", mode=0o600)
     local_stt = FakeRecognizer()
 
     with caplog.at_level(logging.DEBUG):
         # Note: provider stays "local" and voice_id is omitted; stt_provider is independent!
-        plan = _make_plan(home, speech_overrides={"stt_provider": "elevenlabs", "language_code": "en"})
+        plan = _make_plan(home, speech_overrides={"stt_provider": "elevenlabs", "language_code": "en"},
+                          key=SYNTHETIC_KEY)
         factory = service.build_service_stt_factory(plan, lambda: local_stt)
         stt = factory()
 
@@ -586,7 +575,6 @@ async def test_cloud_fallback_stt_mid_call_feed_exception_wakes_next_final_and_f
 async def test_run_service_keeps_pre_auth_digit_recognizer_local_when_cloud_tts_and_stt_enabled(
     home: Path, monkeypatch
 ):
-    _write_private(home / ELEVENLABS_KEY_REL, SYNTHETIC_KEY + "\n", mode=0o600)
     plan = _make_plan(
         home,
         speech_overrides={
@@ -595,6 +583,7 @@ async def test_run_service_keeps_pre_auth_digit_recognizer_local_when_cloud_tts_
             "voice_id": VOICE_ID,
             "language_code": "en",
         },
+        key=SYNTHETIC_KEY,
     )
 
     sentinel_model = object()
@@ -700,26 +689,26 @@ async def test_run_service_keeps_pre_auth_digit_recognizer_local_when_cloud_tts_
     [
         ({"provider": "local"}, None, None),
         ({"provider": "elevenlabs", "voice_id": VOICE_ID}, "valid", "ok"),
-        ({"provider": "elevenlabs", "voice_id": VOICE_ID}, "missing", "local_fallback:key_missing_or_symlink"),
-        ({"provider": "elevenlabs", "voice_id": VOICE_ID}, "bad_perm", "local_fallback:key_permissions"),
+        ({"provider": "elevenlabs", "voice_id": VOICE_ID}, "missing", "local_fallback:key_missing"),
+        ({"provider": "elevenlabs", "voice_id": VOICE_ID}, "old_file_only", "local_fallback:key_missing"),
         ({"stt_provider": "elevenlabs"}, "valid", "ok"),
-        ({"stt_provider": "elevenlabs"}, "missing", "local_fallback:key_missing_or_symlink"),
+        ({"stt_provider": "elevenlabs"}, "missing", "local_fallback:key_missing"),
         ({"provider": "elevenlabs", "stt_provider": "elevenlabs", "voice_id": VOICE_ID}, "valid", "ok"),
         (
             {"provider": "elevenlabs", "stt_provider": "elevenlabs", "voice_id": VOICE_ID},
-            "bad_perm",
-            "local_fallback:key_permissions",
+            "malformed",
+            "local_fallback:key_malformed",
         ),
     ],
     ids=[
         "local",
         "tts-valid-key",
         "tts-missing-key",
-        "tts-bad-perm-key",
+        "tts-old-key-file-only",
         "stt-only-valid-key",
         "stt-only-missing-key",
         "both-valid-key",
-        "both-bad-perm-key",
+        "both-malformed-key",
     ],
 )
 def test_offline_service_main_check_passes_without_network(
@@ -732,16 +721,19 @@ def test_offline_service_main_check_passes_without_network(
     key_mode: str | None,
     expected_status: str | None,
 ):
+    _hermes_absent(monkeypatch)  # standalone: the key comes only from the controller's explicit environment
     if key_mode == "valid":
-        _write_private(home / ELEVENLABS_KEY_REL, SYNTHETIC_KEY + "\n", mode=0o600)
-    elif key_mode == "bad_perm":
-        _write_private(home / ELEVENLABS_KEY_REL, SYNTHETIC_KEY + "\n", mode=0o644)
+        monkeypatch.setenv(ELEVENLABS_KEY_ENV, SYNTHETIC_KEY)
+    elif key_mode == "old_file_only":
+        _write_private(home / OLD_KEY_FILE, SYNTHETIC_KEY + "\n", mode=0o600)
+    elif key_mode == "malformed":
+        monkeypatch.setenv(ELEVENLABS_KEY_ENV, "bad key with spaces")
 
     binding = _binding_for(home)
     settings = load_settings(_raw_settings(speech_overrides=speech_overrides))
     monkeypatch.setattr(service, "bind_profile", lambda environ: binding)
     monkeypatch.setattr(service, "load_profile_settings", lambda: settings)
-    monkeypatch.setattr(service, "read_text_env", lambda profile_home, environ: dict(TEXT_ENV))
+    monkeypatch.setattr(service, "read_text_settings", lambda environ: dict(TEXT_ENV))
     monkeypatch.setenv(RULE_ENV, RULE)
 
     with caplog.at_level(logging.INFO, logger="matrix_caller.service"):

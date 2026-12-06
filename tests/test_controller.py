@@ -161,7 +161,7 @@ def env(tmp_path):
                  "max_attempts": 3},
         "transport": "loopback"})
     settings = dataclasses.replace(settings, limits=Limits(ring_timeout_s=1, max_call_s=5, reply_timeout_s=2))
-    verifier = load_verifier(settings, {"MATRIX_CALLER_AUTH_RULE": "(a * 7 + 3) % 10000"})
+    verifier = load_verifier(settings, {"MATRIX_CALLER_AUTH_RULE": "(a * 7 + 3) % 10000"}.get)
     assert isinstance(verifier, MentalMathVerifier)
     store = CallStore(tmp_path / "calls.db")
     return settings, verifier, store
@@ -523,7 +523,7 @@ async def test_demo_rule_cannot_drive_a_real_transport(env):
     demo = load_settings({"recipients": {"d": {"matrix_user_id": "@qa:matrix.test"}}, "default_recipient": "d",
                           "auth": {"mode": "demo", "inputs": {"a": 4}}, "transport": "loopback"})
     demo_verifier = MentalMathVerifier(load_auth_engine(parse_auth_settings(demo.auth_config,
-                                                                            transport=demo.transport), {}))
+                                                                            transport=demo.transport), {}.get))
 
     class RealishTransport:
         is_loopback = False

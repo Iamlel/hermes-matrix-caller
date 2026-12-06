@@ -26,6 +26,7 @@ from matrix_caller.store import RING_APPROVAL_S, CallStore, Origin, TrialApprova
 from matrix_caller.transport.base import CallHandle
 from matrix_caller.transport.loopback import LoopbackTransport
 from matrix_caller.verifier import DenyVerifier
+from secret_route_support import secret_route  # noqa: F401  (opt-in pytest fixture)
 
 OWNER = "@owner:example.org"
 BOT = "@bot:example.org"
@@ -86,10 +87,17 @@ def binding_for(home):
     return service.bind_profile({}, hermes_home=lambda: home, data_dir=lambda: home / "plugin-data" / "matrix-caller")
 
 
-def make_plan(home, *, raw=None, text_env=None, environ=None, ring_first=True):
+def make_plan(home, *, raw=None, text_env=None, environ=None, ring_first=True, secret_route=None):
+    """``environ`` holds the explicit synthetic test secrets. ``secret_route`` (the opt-in fixture) delivers them
+    through Hermes's scoped helper or, genuinely standalone, as the explicit controller environment; without it the
+    plain mapping is passed as before."""
     settings = load_settings(raw_settings() if raw is None else raw)
-    return service.plan_service(binding_for(home), settings, ENVIRON if environ is None else environ,
-                                TEXT_ENV if text_env is None else text_env, ring_first=ring_first)
+    secrets_ = ENVIRON if environ is None else environ
+    text = TEXT_ENV if text_env is None else text_env
+    if secret_route is None:
+        return service.plan_service(binding_for(home), settings, secrets_, text, ring_first=ring_first)
+    with secret_route.secrets(secrets_) as controller_environ:
+        return service.plan_service(binding_for(home), settings, controller_environ, text, ring_first=ring_first)
 
 
 # ── profile binding ─────────────────────────────────────────────────────────────────────────────────
@@ -131,23 +139,13 @@ def test_profile_settings_need_the_enabled_policy_gate():
             service.load_profile_settings(config_loader=lambda config=config: config)
 
 
-def test_text_env_comes_from_the_private_profile_env_only(home):
+def test_text_settings_come_from_the_controller_environment_never_the_profile_env(home):
     environ = {**TEXT_ENV, "UNRELATED_SECRET": "x"}
-    assert service.read_text_env(home, environ) == TEXT_ENV  # no .env: process environment, known keys only
-    env_file = home / ".env"
-    write_private(env_file, "MATRIX_E2EE_MODE=required\n", 0o644)
-    with pytest.raises(ConfigError, match="mode 0600"):
-        service.read_text_env(home, environ)
-    env_file.unlink()
-    target = home / "elsewhere.env"
-    write_private(target, "MATRIX_E2EE_MODE=required\n")
-    env_file.symlink_to(target)
-    with pytest.raises(ConfigError, match="symlink"):
-        service.read_text_env(home, environ)
-    env_file.unlink()
-    pytest.importorskip("dotenv")
-    write_private(env_file, "MATRIX_E2EE_MODE=required\nMATRIX_ALLOWED_ROOMS='!typed:example.org'\nOTHER=1\n")
-    assert service.read_text_env(home, {}) == {"MATRIX_E2EE_MODE": "required", "MATRIX_ALLOWED_ROOMS": TYPED}
+    expected = {k: v for k, v in TEXT_ENV.items() if k != "MATRIX_ACCESS_TOKEN"}
+    assert service.read_text_settings(environ) == expected  # known nonsecret keys only, never the token
+    write_private(home / ".env", "MATRIX_E2EE_MODE=optional\nMATRIX_DEVICE_ID=BOTDEV\n", 0o644)
+    assert service.read_text_settings(environ) == expected  # a profile .env (even an unsafe one) is irrelevant
+    assert service.read_text_settings({}) == {}
 
 
 def test_exclusive_lock_admits_one_writer_at_a_time(tmp_path):
@@ -164,8 +162,8 @@ def test_exclusive_lock_admits_one_writer_at_a_time(tmp_path):
 # ── plan: existing owner, pinned device, existing room, separate RTC device ─────────────────────────
 
 
-def test_plan_binds_the_existing_owner_device_room_and_the_separate_rtc_device(home):
-    plan = make_plan(home)
+def test_plan_binds_the_existing_owner_device_room_and_the_separate_rtc_device(home, secret_route):
+    plan = make_plan(home, secret_route=secret_route)
     assert plan.binding.home == home and plan.binding.store_path == home / "plugin-data/matrix-caller/calls.db"
     assert (plan.peer.matrix_user_id, plan.peer.device_id, plan.peer.room_id) == (OWNER, "PHONE", MEDIA)
     assert plan.assignment.room_id == MEDIA and dict(plan.assignment.devices) == {OWNER: "PHONE", BOT: "BOTDEV"}
@@ -175,7 +173,7 @@ def test_plan_binds_the_existing_owner_device_room_and_the_separate_rtc_device(h
     assert plan.verifier.name == "mental_math" and plan.verifier.demo is False and plan.ring_first
     assert set(plan.speech) == set(service.SPEECH_DIRS)
     assert RTC_TOKEN not in repr(plan) and RULE not in repr(plan)
-    phone_first = make_plan(home, ring_first=False)
+    phone_first = make_plan(home, ring_first=False, secret_route=secret_route)
     assert not phone_first.ring_first
 
 
@@ -226,8 +224,9 @@ REFUSALS = {
     "text-e2ee-optional": lambda c: c.text.update(MATRIX_E2EE_MODE="optional"),
     "owner-not-allowed-user": lambda c: c.text.update(MATRIX_ALLOWED_USERS="@other:example.org"),
     "extra-allowed-user-with-bundle": lambda c: c.text.update(MATRIX_ALLOWED_USERS=f"{OWNER},@other:example.org"),
-    "text-token-reused-for-rtc": _record(token=TEXT_ENV["MATRIX_ACCESS_TOKEN"]),
     "text-device-reused-for-rtc": lambda c: c.text.update(MATRIX_DEVICE_ID="BOTDEV"),
+    "text-device-missing-token-present": lambda c: c.text.pop("MATRIX_DEVICE_ID"),
+    "text-device-malformed": lambda c: c.text.update(MATRIX_DEVICE_ID="TEXT DEV"),
     "separation-unprovable": lambda c: (c.text.pop("MATRIX_ACCESS_TOKEN"), c.text.pop("MATRIX_DEVICE_ID")),
     "rtc-record-not-private": lambda c: (c.home / "rtc-native" / "bot.json").chmod(0o644),
     "rtc-record-symlink": _symlinked_record,
@@ -244,11 +243,12 @@ REFUSALS = {
 
 
 @pytest.mark.parametrize("name", sorted(REFUSALS))
-def test_plan_fails_closed(home, name):
+def test_plan_fails_closed(home, name, secret_route):
     case = SimpleNamespace(home=home, raw=raw_settings(), text=dict(TEXT_ENV), environ=dict(ENVIRON), ring=True)
     REFUSALS[name](case)
     with pytest.raises(ConfigError):
-        make_plan(home, raw=case.raw, text_env=case.text, environ=case.environ, ring_first=case.ring)
+        make_plan(home, raw=case.raw, text_env=case.text, environ=case.environ, ring_first=case.ring,
+                  secret_route=secret_route)
 
 
 # ── persistent one-shot ring approval ───────────────────────────────────────────────────────────────
@@ -300,13 +300,14 @@ def test_store_backed_ring_gate_expires_and_records_exactly_one_outcome(tmp_path
 
 
 @pytest.mark.parametrize("ring_first", [True, False], ids=["bot-first", "phone-first"])
-async def test_build_transport_uses_the_rtc_device_and_swaps_only_the_signaling_class(home, tmp_path, ring_first):
+async def test_build_transport_uses_the_rtc_device_and_swaps_only_the_signaling_class(home, tmp_path, ring_first,
+                                                                                      secret_route):
     from matrix_caller.transport.matrixrtc import MatrixRTCTransport
     from matrix_caller.transport.rtc_native import NativeSignaling
     from matrix_caller.transport.rtc_ring import RingSignaling
 
     store = CallStore(tmp_path / "calls.db")
-    plan = make_plan(home, ring_first=ring_first)
+    plan = make_plan(home, ring_first=ring_first, secret_route=secret_route)
     matrix, transport = await service.build_transport(plan, store)
     try:
         assert type(matrix) is (RingSignaling if ring_first else NativeSignaling)
@@ -495,7 +496,7 @@ def test_main_opens_a_ring_window_only_through_the_owner_approved_subcommand(hom
     binding = binding_for(home)
     monkeypatch.setattr(service, "bind_profile", lambda environ: binding)
     monkeypatch.setattr(service, "load_profile_settings", lambda: load_settings(raw_settings()))
-    monkeypatch.setattr(service, "read_text_env", lambda profile_home, environ: dict(TEXT_ENV))
+    monkeypatch.setattr(service, "read_text_settings", lambda environ: dict(TEXT_ENV))
     monkeypatch.setenv(RULE_ENV, RULE)
     ran = []
 

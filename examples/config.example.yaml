@@ -1,8 +1,10 @@
 # Synthetic example of the matrix-caller section of a Hermes profile config.yaml.
 # Every identifier is a placeholder on example.org. No secret ever goes in this file:
-# the caller-check rule is read from the environment variable named by auth.rule_env,
+# the caller-check rule is the private secret named by auth.rule_env, resolved through Hermes get_secret
+# (or, with no Hermes installed at all, the controller's own environment),
 # the RTC bot's own device session lives in bot.json next to rtc.assignment_file, and
-# an optional ElevenLabs API key lives in a mode-0600 file at speech/elevenlabs.key.
+# an optional ElevenLabs API key reaches the controller only as ELEVENLABS_API_KEY through Hermes get_secret
+# (or, with no Hermes installed at all, the controller's own environment; see README "Controller environment").
 plugins:
   enabled: [matrix-caller]
   entries:

@@ -24,14 +24,18 @@ Repository = "https://github.com/Iamlel/hermes-matrix-caller"
 matrix-caller-controller = "matrix_caller.service:main"
 
 [project.optional-dependencies]
+# Controller-only extras; install them in a separate controller venv (README, "Install"). Each range is the oldest
+# release with every API we call up to the next series that may remove one. Reasons and tested versions are in
+# docs/PACKAGING.md ("Dependency ranges"); tests/test_dependency_contract.py keeps the two in sync.
 # MatrixRTC signaling + LiveKit media (transport/rtc_signaling.py, transport/matrixrtc.py).
-rtc = ["httpx", "livekit"]
+rtc = ["httpx>=0.20,<0.29", "livekit>=1.1.14,<2"]
 # Native Element X / Element Web room-state mode with Olm media keys (transport/rtc_native*.py).
-native = ["httpx", "livekit", "aiohttp", "aiosqlite", "mautrix[e2be]"]
+native = ["httpx>=0.20,<0.29", "livekit>=1.1.14,<2", "aiohttp>=3.3,<4", "aiosqlite>=0.20,<0.23",
+          "mautrix[encryption]>=0.21,<0.22"]
 # Optional post-auth cloud TTS/STT (speech/elevenlabs.py).
-elevenlabs = ["websockets"]
+elevenlabs = ["websockets>=14,<16"]
 # Local speech recognition (speech/vosk_local.py).
-vosk = ["vosk"]
+vosk = ["vosk>=0.3.45,<0.4"]
 
 [tool.hatch.build.targets.wheel]
 # Two MIT-licensed import packages in one distribution: `matrix_caller` (core) and `matrix_caller_verifier`

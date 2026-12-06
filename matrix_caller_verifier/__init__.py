@@ -10,15 +10,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from .config import load_auth_engine, parse_auth_settings
+from .config import RuleLookup, load_auth_engine, parse_auth_settings
 from .mental_math import MentalMathVerifier
 
-__all__ = ["MentalMathVerifier", "load"]
+__all__ = ["MentalMathVerifier", "RuleLookup", "load"]
 
 
-def load(auth_config: Mapping[str, Any], env: Mapping[str, str], *, transport: str) -> MentalMathVerifier:
-    """Validate the ``auth`` section, read the rule from ``env`` and return a ready verifier.
+def load(auth_config: Mapping[str, Any], rule_lookup: RuleLookup, *, transport: str) -> MentalMathVerifier:
+    """Validate the ``auth`` section, resolve the rule through the injected ``rule_lookup`` (once, for
+    ``auth.rule_env``; never in demo mode) and return a ready verifier.
 
     Raises ``ConfigError`` naming the defect class only; the rule never appears in an error or repr."""
     settings = parse_auth_settings(auth_config, transport=transport)
-    return MentalMathVerifier(load_auth_engine(settings, env))
+    return MentalMathVerifier(load_auth_engine(settings, rule_lookup))

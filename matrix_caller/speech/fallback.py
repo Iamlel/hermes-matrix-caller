@@ -1,19 +1,19 @@
 """Post-auth ElevenLabs TTS and realtime STT with fail-open local fallback.
 
 Portable shipped module: stdlib and package-relative imports only, no lab modules, and no secrets in logs,
-exceptions, or ``repr``.
+exceptions, or ``repr``. It never opens a file: the API key arrives only through Hermes's secret route (or, for a
+strictly standalone controller without Hermes, its explicitly supplied environment) via an in-memory key loader.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import logging
-import os
 import re
-import stat
-from collections.abc import AsyncIterator, Callable
-from pathlib import Path
+import sys
+from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any, Protocol
 
 from ..audio import resample
@@ -24,26 +24,26 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "CLOUD_TIMEOUT_S",
-    "ELEVENLABS_KEY_REL",
-    "MAX_KEY_BYTES",
+    "ELEVENLABS_KEY_ENV",
     "MAX_PCM",
     "MAX_TEXT",
     "STT_START_TIMEOUT_S",
     "BufferedProvider",
     "CloudFallbackSTT",
     "CloudFallbackTTS",
-    "KeyFileError",
+    "SpeechKeyError",
     "build_stt_factory",
     "build_synthesizer",
-    "check_elevenlabs_key_file",
     "collect_pcm",
-    "read_private_key",
+    "hermes_secret_getter",
+    "resolve_elevenlabs_key",
     "valid_elevenlabs_key",
     "valid_voice_id",
 ]
 
-ELEVENLABS_KEY_REL = Path("speech") / "elevenlabs-key"
-MAX_KEY_BYTES = 512
+#: The named credential, resolved through Hermes's public ``agent.secret_scope.get_secret`` when Hermes's ``agent``
+#: package is present, and from the controller's explicitly supplied environment only when it is genuinely absent.
+ELEVENLABS_KEY_ENV = "ELEVENLABS_API_KEY"
 MAX_PCM = 16_000 * 2 * 50
 MAX_TEXT = 1200
 CLOUD_TIMEOUT_S = 12.0
@@ -62,10 +62,9 @@ class BufferedProvider(Protocol):
     def synthesize(self, text: str) -> AsyncIterator[bytes]: ...
 
 
-class KeyFileError(ValueError):
-    """Raised when a private key file is missing, unsafe, oversized, or malformed.
-
-    Never includes the key or file content.
+class SpeechKeyError(ValueError):
+    """The cloud speech key is unavailable; ``reason`` is a fixed metadata-only code (``key_missing``,
+    ``key_malformed`` or ``key_unavailable``). Never includes the key or any lookup detail.
     """
 
     def __init__(self, reason: str) -> None:
@@ -83,62 +82,91 @@ def valid_elevenlabs_key(key: str) -> bool:
     return isinstance(key, str) and _KEY_RE.fullmatch(key) is not None
 
 
-def read_private_key(path: Path, *, max_bytes: int = MAX_KEY_BYTES) -> str:
-    """Read and validate a single-line, mode-0600 regular key file without following symlinks."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        raise KeyFileError("key_missing_or_symlink") from None
-    try:
-        try:
-            info = os.fstat(fd)
-        except OSError:
-            raise KeyFileError("key_missing_or_symlink") from None
-        if not stat.S_ISREG(info.st_mode):
-            raise KeyFileError("key_not_regular")
-        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
-            raise KeyFileError("key_permissions")
-        if info.st_size > max_bytes:
-            raise KeyFileError("key_too_large")
-        if info.st_size <= 0:
-            raise KeyFileError("key_malformed")
-        try:
-            with os.fdopen(fd, "rb", closefd=False) as handle:
-                raw = handle.read(max_bytes + 1)
-        except OSError:
-            raise KeyFileError("key_missing_or_symlink") from None
-    finally:
-        os.close(fd)
+SecretGetter = Callable[[str], "str | None"]
 
-    if len(raw) > max_bytes:
-        raise KeyFileError("key_too_large")
-    if not raw:
-        raise KeyFileError("key_malformed")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise KeyFileError("key_malformed") from None
+#: The Hermes package that owns the public secret helper. Only this top-level package being unimportable (not found,
+#: or blocked as ``None`` in ``sys.modules``) counts as "Hermes is genuinely absent": a strictly standalone controller,
+#: as in the pinned compatibility contract.
+_HERMES_PACKAGE = "agent"
 
-    if text.endswith("\r\n"):
-        key = text[:-2]
-    elif text.endswith("\n"):
-        key = text[:-1]
-    else:
-        key = text
-    if not key or "\n" in key or "\r" in key or not valid_elevenlabs_key(key):
-        raise KeyFileError("key_malformed")
+
+def _helper_unavailable(name: str) -> str | None:
+    """The getter for a Hermes helper that is present but cannot be used: every lookup refuses (fails closed)."""
+    raise SpeechKeyError("key_unavailable")
+
+
+def _hermes_package_absent() -> bool:
+    """True only when no ``agent`` package can be imported at all: blocked (``None`` in ``sys.modules``) or found by
+    no import finder. ``find_spec`` on a top-level name locates the package without running any of its code."""
+    if _HERMES_PACKAGE in sys.modules:
+        return sys.modules[_HERMES_PACKAGE] is None
+    try:
+        return importlib.util.find_spec(_HERMES_PACKAGE) is None
+    except (ImportError, ValueError):
+        return False
+
+
+def hermes_secret_getter() -> SecretGetter | None:
+    """Hermes's public ``agent.secret_scope.get_secret``, or ``None`` only when Hermes is genuinely absent.
+
+    ``None`` means the ``agent`` package itself is not importable (a strictly standalone controller), so the caller may
+    use the controller's explicitly supplied environment. Any other failure means Hermes is present but its helper is
+    unusable (the helper or its package is missing a dependency of its own, raises while importing, lacks
+    ``secret_scope`` or a callable ``get_secret``): the returned getter then refuses every lookup, so speech stays local
+    and the environment is never read in its place. Called only when cloud speech is configured, so a local-speech
+    controller never imports Hermes.
+    """
+    try:
+        from agent.secret_scope import get_secret
+    except ModuleNotFoundError as exc:
+        absent = exc.name in (_HERMES_PACKAGE, f"{_HERMES_PACKAGE}.secret_scope") and _hermes_package_absent()
+        return None if absent else _helper_unavailable
+    except Exception:
+        return _helper_unavailable
+    return get_secret if callable(get_secret) else _helper_unavailable
+
+
+def resolve_elevenlabs_key(*, environ: Mapping[str, str], secret_getter: SecretGetter | None) -> tuple[str, str]:
+    """The ElevenLabs API key and where it came from, or ``SpeechKeyError`` with a fixed reason.
+
+    * ``secret_getter`` given (Hermes is present): ``ELEVENLABS_API_KEY`` only through it (source ``hermes_secret``);
+      ``environ`` is never consulted. A refused or failing lookup is ``key_unavailable``; a scope miss is
+      ``key_missing``. Both keep speech local.
+    * ``secret_getter`` is ``None`` (Hermes genuinely absent): ``ELEVENLABS_API_KEY`` from ``environ``, the
+      controller's explicitly supplied environment (source ``controller_env``).
+
+    A set but malformed value is ``key_malformed``. Never opens a file and never includes a key in an error."""
+    try:
+        if secret_getter is not None:
+            value, source = secret_getter(ELEVENLABS_KEY_ENV), "hermes_secret"
+        else:
+            value, source = environ.get(ELEVENLABS_KEY_ENV), "controller_env"
+    except Exception:
+        raise SpeechKeyError("key_unavailable") from None
+    if value is not None and not isinstance(value, str):
+        raise SpeechKeyError("key_malformed")
+    if not value:
+        raise SpeechKeyError("key_missing")
+    if not valid_elevenlabs_key(value):
+        raise SpeechKeyError("key_malformed")
+    return value, source
+
+
+def _missing_key() -> str:
+    raise SpeechKeyError("key_missing")
+
+
+def _load_key(key_loader: Callable[[], str] | None) -> str:
+    """The key from the injected in-memory loader as a ``str``, or ``SpeechKeyError`` with a fixed reason."""
+    try:
+        key = (key_loader or _missing_key)()
+    except SpeechKeyError:
+        raise
+    except Exception:
+        raise SpeechKeyError("key_unavailable") from None
+    if not isinstance(key, str):
+        raise SpeechKeyError("key_malformed")
     return key
-
-
-def check_elevenlabs_key_file(path: Path) -> tuple[bool, str]:
-    """Offline check of the ElevenLabs key file: returns ``(True, 'ok')`` or ``(False, fixed_reason)``."""
-    try:
-        read_private_key(path)
-    except KeyFileError as exc:
-        return False, exc.reason
-    except OSError:
-        return False, "key_missing_or_symlink"
-    return True, "ok"
 
 
 async def collect_pcm(primary: BufferedProvider, text: str, *, timeout_s: float = CLOUD_TIMEOUT_S) -> bytes:
@@ -195,20 +223,21 @@ class CloudFallbackTTS:
             yield resample(chunk, self._local.sample_rate, self.sample_rate)
 
 
-def build_synthesizer(local: Synthesizer, *, provider: str, voice_id: str, key_path: Path) -> Synthesizer:
-    """Build the configured post-auth synthesizer, failing open to ``local`` when ElevenLabs cannot be configured."""
+def build_synthesizer(local: Synthesizer, *, provider: str, voice_id: str,
+                      key_loader: Callable[[], str] | None = None) -> Synthesizer:
+    """Build the configured post-auth synthesizer, failing open to ``local`` when ElevenLabs cannot be configured.
+
+    ``key_loader`` is the injected in-memory resolver (the controller's Hermes-route loader); without one, speech
+    stays local."""
     if provider == "local":
         return local
     if provider != "elevenlabs":
         raise ValueError("unsupported speech provider")
     try:
-        key = read_private_key(key_path)
+        key = _load_key(key_loader)
         primary = ElevenLabsStreamTTS(key, voice_id)
-    except KeyFileError as exc:
+    except SpeechKeyError as exc:
         logger.info("rtc_speech stage=configure outcome=local_fallback reason=%s", exc.reason)
-        return local
-    except OSError:
-        logger.info("rtc_speech stage=configure outcome=local_fallback reason=%s", "key_missing_or_symlink")
         return local
     except (ValueError, ElevenLabsError):
         logger.info("rtc_speech stage=configure outcome=local_fallback reason=%s", "invalid_config")
@@ -363,10 +392,13 @@ def build_stt_factory(
     local_factory: Callable[[], StreamingRecognizer],
     *,
     stt_provider: str,
-    key_path: Path,
     language_code: str | None = None,
+    key_loader: Callable[[], str] | None = None,
 ) -> Callable[[], StreamingRecognizer]:
-    """Build the post-auth STT factory, failing open to ``local_factory`` when ElevenLabs cannot be configured."""
+    """Build the post-auth STT factory, failing open to ``local_factory`` when ElevenLabs cannot be configured.
+
+    ``key_loader`` is the injected in-memory resolver, called each time a recognizer is built; without one, STT
+    stays local."""
     if stt_provider == "local":
         return local_factory
     if stt_provider != "elevenlabs":
@@ -377,13 +409,10 @@ def build_stt_factory(
     def _factory() -> StreamingRecognizer:
         local = local_factory()
         try:
-            key = read_private_key(key_path)
+            key = _load_key(key_loader)
             primary = ElevenLabsRealtimeSTT(key, language_code=lang)
-        except KeyFileError as exc:
+        except SpeechKeyError as exc:
             logger.info("rtc_speech stage=stt_configure outcome=local_fallback reason=%s", exc.reason)
-            return local
-        except OSError:
-            logger.info("rtc_speech stage=stt_configure outcome=local_fallback reason=%s", "key_missing_or_symlink")
             return local
         except (ValueError, ElevenLabsError):
             logger.info("rtc_speech stage=stt_configure outcome=local_fallback reason=%s", "invalid_config")

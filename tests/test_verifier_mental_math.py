@@ -304,15 +304,15 @@ def test_auth_section_defaults():
 def test_load_auth_engine_errors_never_echo_the_rule():
     settings = parse_auth_settings({"inputs": {"a": 4}, "answer_digits": [4, 4]}, transport="matrixrtc")
     with pytest.raises(ConfigError, match="MATRIX_CALLER_AUTH_RULE is not set"):
-        load_auth_engine(settings, {})
+        load_auth_engine(settings, {}.get)
     with pytest.raises(ConfigError, match="public demonstration rule"):
-        load_auth_engine(settings, {"MATRIX_CALLER_AUTH_RULE": " ".join(DEMO_RULE)})
+        load_auth_engine(settings, {"MATRIX_CALLER_AUTH_RULE": " ".join(DEMO_RULE)}.get)
     for bad, defect in (("a", "rule output is the identity of its input"), ("a +", "rule does not compile"),
                         ("7", "rule output is constant")):
         with pytest.raises(ConfigError) as caught:
-            load_auth_engine(settings, {"MATRIX_CALLER_AUTH_RULE": bad})
+            load_auth_engine(settings, {"MATRIX_CALLER_AUTH_RULE": bad}.get)
         assert str(caught.value) == f"auth rule rejected: {defect}"  # the defect class only, never the source
-    engine_ = load_auth_engine(settings, {"MATRIX_CALLER_AUTH_RULE": RULE})
+    engine_ = load_auth_engine(settings, {"MATRIX_CALLER_AUTH_RULE": RULE}.get)
     assert engine_.demo is False and "a * 7" not in repr(engine_)
-    demo = load_auth_engine(parse_auth_settings({"mode": "demo"}, transport="loopback"), {})
+    demo = load_auth_engine(parse_auth_settings({"mode": "demo"}, transport="loopback"), {}.get)
     assert demo.demo is True

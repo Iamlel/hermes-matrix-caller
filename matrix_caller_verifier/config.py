@@ -1,15 +1,18 @@
 """Strict validation of the ``auth`` settings section for the mental-math verifier.
 
 Moved from core ``matrix_caller.config`` with identical validation and error messages. The real challenge
-rule is read from the environment variable named by ``auth.rule_env`` (the profile ``.env`` / secret store) by
-the controller only; ``auth.rule`` is rejected outright so a rule cannot be pasted into config.yaml by mistake.
-Errors are ``ConfigError`` (core's class, re-exported by ``matrix_caller.verifier``) and name the defect class,
-never the rule.
+rule is the private secret named by ``auth.rule_env``; ``auth.rule`` is rejected outright so a rule cannot be pasted
+into config.yaml by mistake. This package never reads an environment, a ``.env`` or any file for it: the caller
+injects a ``RuleLookup`` (the controller passes Hermes's public ``get_secret`` when Hermes is present, and a
+lookup over its explicitly supplied environment only when Hermes is genuinely absent), so this module needs neither
+Hermes nor any speech or network library. The lookup is asked exactly once, for ``auth.rule_env``, and never in
+demo mode. Errors are ``ConfigError`` (core's class, re-exported by ``matrix_caller.verifier``) and name the defect
+class and the secret's name, never the rule.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,10 +21,13 @@ from matrix_caller.verifier import ConfigError
 from .auth import AuthEngine, AuthPolicy
 from .challenge import ChallengeSpec, RuleValidationError, validate_rule
 
-__all__ = ["DEMO_RULE", "AuthSettings", "load_auth_engine", "parse_auth_settings"]
+__all__ = ["DEMO_RULE", "AuthSettings", "RuleLookup", "load_auth_engine", "parse_auth_settings"]
 
 #: Demonstration only. Usable exclusively with ``auth.mode: demo`` and the in-process loopback transport.
 DEMO_RULE = "(a * 3 + 7) % 10000"
+
+#: Resolves one secret by name: the rule text, or ``None`` when it is not set. May raise to refuse.
+RuleLookup = Callable[[str], "str | None"]
 
 _AUTH_KEYS = {"verifier", "mode", "rule_env", "inputs", "answer_digits", "max_attempts", "max_unparsed",
               "challenge_ttl_s", "auth_deadline_s", "allow_oh"}
@@ -112,14 +118,30 @@ class _LabelledEngine(AuthEngine):
     demo: bool = False
 
 
-def load_auth_engine(settings: AuthSettings, environ: Mapping[str, str]) -> _LabelledEngine:
-    """Controller-side only. Errors name the defect class, never the rule."""
+def _resolve_rule(settings: AuthSettings, rule_lookup: RuleLookup) -> str:
+    """The rule from the injected lookup, asked once for ``auth.rule_env``. Fails closed on a refusal, a miss or a
+    non-text value; the lookup's own error (which may quote anything) is dropped, never chained or echoed."""
+    try:
+        source = rule_lookup(settings.rule_env)
+    except Exception:
+        raise ConfigError(f"auth rule secret {settings.rule_env} is unavailable (lookup refused); "
+                          "refusing to start") from None
+    if source is not None and not isinstance(source, str):
+        raise ConfigError(f"auth rule secret {settings.rule_env} is not text")
+    if not source or not source.strip():
+        raise ConfigError(f"auth rule secret {settings.rule_env} is not set")
+    return source
+
+
+def load_auth_engine(settings: AuthSettings, rule_lookup: RuleLookup) -> _LabelledEngine:
+    """Controller-side only. ``rule_lookup`` is an injected resolver, never an environment mapping; it is not
+    called in demo mode. Errors name the defect class, never the rule."""
+    if isinstance(rule_lookup, Mapping) or not callable(rule_lookup):
+        raise TypeError("rule_lookup must be a callable secret resolver, not a mapping")
     if settings.auth_mode == "demo":
         source = DEMO_RULE
     else:
-        source = environ.get(settings.rule_env, "")
-        if not source.strip():
-            raise ConfigError(f"auth rule env var {settings.rule_env} is not set")
+        source = _resolve_rule(settings, rule_lookup)
         if settings.transport != "loopback" and "".join(source.split()) == "".join(DEMO_RULE.split()):
             raise ConfigError("public demonstration rule cannot protect a real call")
     try:

@@ -14,8 +14,10 @@ This module is the separate controller process that serves them, bound to exactl
 * Only the existing enrolled owner, the owner's existing pinned device and the existing two-member native room
   are used. Nothing here creates rooms, devices, tokens or approvals while running.
 * The RTC bot uses its own device session record and Olm store next to the room assignment, never the text
-  gateway's token, device or store. One exclusive lock per plugin data directory and one per RTC device keep a
-  single writer for each.
+  gateway's device or store. The controller never reads the profile ``.env`` or the text gateway's access token:
+  the text gateway's nonsecret settings (``TEXT_ENV_KEYS``) come only from the controller's own explicit
+  environment, and its ``MATRIX_DEVICE_ID`` must be a well-formed device ID different from the RTC device. One
+  exclusive lock per plugin data directory and one per RTC device keep a single writer for each.
 * Bot-first ringing (``run --ring-first``) is only for an installed owner bundle and consumes that bundle's
   one-shot ring approval through the store (``RingGate``). Restart recovery (``CallController.start``) fails a
   claimed but unfinished ring closed, so it can never be claimed again.
@@ -30,11 +32,10 @@ import argparse
 import asyncio
 import contextlib
 import fcntl
-import hmac
-import io
 import json
 import logging
 import os
+import re
 import signal
 import stat
 import time
@@ -53,10 +54,13 @@ from .origin import DM_PREFIX, OriginError, origin_room
 from .owner_trust import RoomAssignmentV2, load_assignment
 from .scheduled_calls import CRON_PLATFORM
 from .speech.fallback import (
-    ELEVENLABS_KEY_REL,
+    ELEVENLABS_KEY_ENV,
+    SecretGetter,
+    SpeechKeyError,
     build_stt_factory,
     build_synthesizer,
-    check_elevenlabs_key_file,
+    hermes_secret_getter,
+    resolve_elevenlabs_key,
     valid_voice_id,
 )
 from .store import TERMINAL_STATES, CallRecord, CallStore, Origin, TrialApprovalError
@@ -67,19 +71,23 @@ logger = logging.getLogger(__name__)
 __all__ = ["InboundWatcher", "ProfileBinding", "ProfileCallController", "ServicePlan", "call_ring_gate",
            "read_session_id", "bind_profile", "build_parser", "build_service_stt_factory",
            "build_service_synthesizer",
-           "build_transport", "check_text_separation", "exclusive_lock", "load_profile_settings", "main",
-           "native_bot", "origin_refusal", "plan_service", "read_text_env", "resolve_home", "ring_gate",
+           "auth_rule_lookup", "build_transport", "check_text_separation", "elevenlabs_key_loader", "exclusive_lock",
+           "load_profile_settings", "main",
+           "native_bot", "origin_refusal", "plan_service", "read_text_settings", "resolve_home", "ring_gate",
            "run_service", "speech_paths"]
 
 PLUGIN_NAME = "matrix-caller"
-#: The text gateway's profile settings this controller reads, only to prove it stays separate from them.
-TEXT_TOKEN_ENV = "MATRIX_ACCESS_TOKEN"
+#: The text gateway's nonsecret settings this controller needs, only to prove it stays separate from them. They are
+#: copied by the operator into the controller's own environment; the controller never reads the profile ``.env``
+#: and never reads or compares the text gateway's access token.
 TEXT_DEVICE_ENV = "MATRIX_DEVICE_ID"
 TYPED_ROOMS_ENV = "MATRIX_ALLOWED_ROOMS"
 MEDIA_ROOMS_ENV = "MATRIX_CALL_MEDIA_ROOMS"
 ALLOWED_USERS_ENV = "MATRIX_ALLOWED_USERS"
 E2EE_ENV = "MATRIX_E2EE_MODE"
-TEXT_ENV_KEYS = (TEXT_TOKEN_ENV, TEXT_DEVICE_ENV, TYPED_ROOMS_ENV, MEDIA_ROOMS_ENV, ALLOWED_USERS_ENV, E2EE_ENV)
+TEXT_ENV_KEYS = (TEXT_DEVICE_ENV, TYPED_ROOMS_ENV, MEDIA_ROOMS_ENV, ALLOWED_USERS_ENV, E2EE_ENV)
+#: A Matrix device ID as recipients accept it (``config._DEVICE``); anything else is refused, never normalised.
+_TEXT_DEVICE = re.compile(r"[A-Za-z0-9._-]{1,128}", re.ASCII)
 #: The RTC bot's own device session record, next to the room assignment (as the reviewed lab layout).
 BOT_RECORD = "bot.json"
 CONTROLLER_LOCK = "controller.lock"
@@ -201,22 +209,12 @@ def load_profile_settings(*, config_loader: Callable[[], Any] | None = None) -> 
     return load_settings(raw)
 
 
-def read_text_env(home: Path, environ: Mapping[str, str]) -> dict[str, str]:
-    """The text gateway's room/user/device settings, from the private profile ``.env`` when it exists, else from
-    the process environment. Only ``TEXT_ENV_KEYS`` are kept; the token is used for one comparison only."""
-    path = home / ".env"
-    if not os.path.lexists(path):
-        return {key: value for key in TEXT_ENV_KEYS if isinstance(value := environ.get(key), str) and value}
-    data = _read_owned(path, "the profile .env", private=True)
-    try:
-        from dotenv import dotenv_values
-    except ImportError:
-        raise ConfigError("reading the profile .env needs python-dotenv (part of the Hermes runtime)") from None
-    try:
-        values = dotenv_values(stream=io.StringIO(data.decode("utf-8")), interpolate=False)
-    except Exception:
-        raise ConfigError("the profile .env could not be parsed") from None
-    return {key: value for key in TEXT_ENV_KEYS if isinstance(value := values.get(key), str) and value}
+def read_text_settings(environ: Mapping[str, str]) -> dict[str, str]:
+    """The text gateway's nonsecret room/user/device settings from the controller's own explicit environment.
+
+    Only the five ``TEXT_ENV_KEYS`` are looked up (never enumerated, never the access token), and no file is read:
+    the operator gives the controller exactly these values (see README, "Controller environment")."""
+    return {key: value for key in TEXT_ENV_KEYS if isinstance(value := environ.get(key), str) and value}
 
 
 # ── existing owner, pinned device, existing room; separation from the text gateway ────────────────
@@ -260,7 +258,9 @@ def native_bot(home: Path, settings: Settings, peer: Recipient,
     """The existing room assignment, the RTC bot's own device session record and its Olm store directory.
 
     Fails closed unless the enrolled owner, pinned device and room(s) match the assignment, the record's device is
-    the assignment's bot device, and that session is provably not the text gateway's (token and/or device)."""
+    the assignment's bot device, and the text gateway's ``MATRIX_DEVICE_ID`` is a well-formed device ID that differs
+    from it. The text gateway's token is never looked up: ``run`` later proves with ``whoami`` that the RTC token
+    belongs to exactly the assignment's bot device, so a distinct device also means a distinct session."""
     profile = settings.rtc
     if profile is None:
         raise ConfigError("native calling needs the profile's rtc section; there is no default")
@@ -298,11 +298,14 @@ def native_bot(home: Path, settings: Settings, peer: Recipient,
             raise ConfigError("the RTC bot device does not match the room assignment")
     elif bot == peer.matrix_user_id or assignment.devices.get(bot) != device:
         raise ConfigError("the RTC bot device does not match the room assignment")
-    text_token, text_device = text_env.get(TEXT_TOKEN_ENV), text_env.get(TEXT_DEVICE_ENV)
-    if not text_token and not text_device:
-        raise ConfigError("cannot prove the RTC device is separate from the text gateway device")
-    if ((text_token and hmac.compare_digest(text_token.encode(), token.encode()))
-            or (text_device and text_device == device)):
+    text_device = text_env.get(TEXT_DEVICE_ENV)
+    if not isinstance(text_device, str) or not text_device:
+        raise ConfigError("cannot prove the RTC device is separate from the text gateway device: set "
+                          "MATRIX_DEVICE_ID in the controller environment")
+    if not _TEXT_DEVICE.fullmatch(text_device):
+        raise ConfigError("cannot prove the RTC device is separate from the text gateway device: "
+                          "MATRIX_DEVICE_ID is not a Matrix device ID")
+    if text_device == device:
         raise ConfigError("the RTC bot must use its own device session, never the text gateway's")
     return assignment, {"mxid": bot, "device": device, "token": token}, path.parent / "crypto" / f"bot-{device}"
 
@@ -349,6 +352,10 @@ class ServicePlan:
     speech_voice_id: str = ""
     speech_language_code: str = ""
     speech_key_status: str = ""
+    #: Where the ElevenLabs key was found (``hermes_secret`` or ``controller_env``); never the key.
+    speech_key_source: str = ""
+    #: Resolves the key again when a cloud adapter is built (``None`` for local speech). Never in ``repr``.
+    speech_key_loader: Callable[[], str] | None = field(default=None, repr=False, compare=False)
 
     @property
     def durable_ring(self) -> bool:
@@ -360,9 +367,51 @@ class ServicePlan:
         return self.crypto_dir.parent / f"{self.crypto_dir.name}.lock"
 
 
+_HERMES_GETTER: Any = object()  # sentinel: detect Hermes's get_secret only when cloud speech is configured
+
+
+def elevenlabs_key_loader(environ: Mapping[str, str], *,
+                          secret_getter: SecretGetter | None | Any = _HERMES_GETTER) -> Callable[[], tuple[str, str]]:
+    """A resolver for the opt-in ElevenLabs key (see ``resolve_elevenlabs_key``). When Hermes is present, only its
+    public ``get_secret`` is asked and ``environ`` is never read; only when Hermes is genuinely absent is
+    ``ELEVENLABS_API_KEY`` (and nothing else) taken from ``environ``. No file is ever read."""
+    getter = hermes_secret_getter() if secret_getter is _HERMES_GETTER else secret_getter
+    if getter is not None:
+        return lambda: resolve_elevenlabs_key(environ={}, secret_getter=getter)
+    value = environ.get(ELEVENLABS_KEY_ENV)
+    scoped = {ELEVENLABS_KEY_ENV: value} if isinstance(value, str) else {}
+    return lambda: resolve_elevenlabs_key(environ=scoped, secret_getter=None)
+
+
+def auth_rule_lookup(environ: Mapping[str, str], *,
+                     secret_getter: SecretGetter | None | Any = _HERMES_GETTER) -> Callable[[str], str | None]:
+    """The resolver for the private caller-check rule named by ``auth.rule_env``, handed to ``load_verifier``.
+
+    Same route as the ElevenLabs key (``hermes_secret_getter``), probed lazily on the first lookup so that demo mode
+    and ``auth.verifier: none`` never touch Hermes or any secret. When Hermes is present, only its public
+    ``get_secret`` is asked and ``environ`` is never read: a refusal, a broken helper, a scoped miss or an empty value
+    makes the verifier refuse to start. Only when Hermes is genuinely absent (``hermes_secret_getter()`` is ``None``,
+    or a standalone caller passes ``secret_getter=None`` explicitly) is the one requested name read from ``environ``,
+    the controller's explicitly supplied environment. No file is ever read and nothing here logs the value."""
+
+    def lookup(name: str) -> str | None:
+        getter = hermes_secret_getter() if secret_getter is _HERMES_GETTER else secret_getter
+        if getter is not None:
+            return getter(name)
+        value = environ.get(name)
+        return value if isinstance(value, str) else None
+
+    return lookup
+
+
 def plan_service(binding: ProfileBinding, settings: Settings, environ: Mapping[str, str],
-                 text_env: Mapping[str, str], *, ring_first: bool = False) -> ServicePlan:
-    """Validate the whole production configuration without touching the network or the call store."""
+                 text_env: Mapping[str, str], *, ring_first: bool = False,
+                 secret_getter: SecretGetter | None | Any = _HERMES_GETTER) -> ServicePlan:
+    """Validate the whole production configuration without touching the network or the call store.
+
+    ``environ`` is the controller's own explicit environment; ``text_env`` its ``read_text_settings``. Secrets (the
+    caller-check rule and the optional ElevenLabs key) come through Hermes's ``get_secret`` when Hermes is present
+    and from ``environ`` only when it is genuinely absent; ``secret_getter`` overrides that probe for both."""
     if settings.transport != "matrixrtc":
         raise ConfigError("the production controller only drives real MatrixRTC calls")
     peers = list(settings.recipients.values())
@@ -397,11 +446,21 @@ def plan_service(binding: ProfileBinding, settings: Settings, environ: Mapping[s
     speech_stt_provider = settings.speech.get("stt_provider", "local")
     speech_voice_id = settings.speech.get("voice_id", "") if speech_provider == "elevenlabs" else ""
     speech_language_code = settings.speech.get("language_code", "") if speech_stt_provider == "elevenlabs" else ""
-    speech_key_status = ""
+    speech_key_status = speech_key_source = ""
+    key_loader: Callable[[], str] | None = None
     if speech_provider == "elevenlabs" or speech_stt_provider == "elevenlabs":
-        key_ok, key_reason = check_elevenlabs_key_file(binding.home / ELEVENLABS_KEY_REL)
-        speech_key_status = "ok" if key_ok else f"local_fallback:{key_reason}"
-    verifier = load_verifier(settings, environ)
+        resolve = elevenlabs_key_loader(environ, secret_getter=secret_getter)
+        try:
+            _, speech_key_source = resolve()
+            speech_key_status = "ok"
+        except SpeechKeyError as exc:
+            speech_key_status = f"local_fallback:{exc.reason}"
+
+        def load_key() -> str:  # resolved again each time a cloud adapter is built
+            return resolve()[0]
+
+        key_loader = load_key
+    verifier = load_verifier(settings, auth_rule_lookup(environ, secret_getter=secret_getter))
     if getattr(verifier, "name", "none") == "none" or getattr(verifier, "demo", True) is not False:
         raise ConfigError("real calls need a configured, non-demonstration caller verifier")
     if eligible_rooms:
@@ -411,7 +470,8 @@ def plan_service(binding: ProfileBinding, settings: Settings, environ: Mapping[s
     return ServicePlan(binding, settings, peer, assignment, MappingProxyType(record), crypto_dir, verifier, speech,
                        ring_first, eligible, eligible_rooms=eligible_rooms, speech_provider=speech_provider,
                        speech_stt_provider=speech_stt_provider, speech_voice_id=speech_voice_id,
-                       speech_language_code=speech_language_code, speech_key_status=speech_key_status)
+                       speech_language_code=speech_language_code, speech_key_status=speech_key_status,
+                       speech_key_source=speech_key_source, speech_key_loader=key_loader)
 
 
 # ── one-shot ring approval and the origin-bound controller ────────────────────────────────────────
@@ -752,13 +812,17 @@ async def build_transport(plan: ServicePlan, store: CallStore) -> tuple[Any, Any
     return matrix, transport
 
 
+def _no_key() -> str:
+    raise SpeechKeyError("key_missing")
+
+
 def build_service_synthesizer(plan: ServicePlan, local_synth: Any) -> Any:
     """Select local or ElevenLabs-with-local-fallback TTS for ``plan`` without touching the network."""
     return build_synthesizer(
         local_synth,
         provider=plan.speech_provider,
         voice_id=plan.speech_voice_id,
-        key_path=plan.binding.home / ELEVENLABS_KEY_REL,
+        key_loader=plan.speech_key_loader or _no_key,
     )
 
 
@@ -767,7 +831,7 @@ def build_service_stt_factory(plan: ServicePlan, local_factory: Callable[[], Any
     return build_stt_factory(
         local_factory,
         stt_provider=plan.speech_stt_provider,
-        key_path=plan.binding.home / ELEVENLABS_KEY_REL,
+        key_loader=plan.speech_key_loader or _no_key,
         language_code=plan.speech_language_code or None,
     )
 
@@ -859,6 +923,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("livekit").disabled = True
     try:
+        # Snapshot of the controller's own explicit environment, taken before any Hermes module is imported.
         environ = dict(os.environ)
         binding = bind_profile(environ)
         settings = load_profile_settings()
@@ -868,14 +933,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Released {released} admission fence entries")
             return 0
         ring_first = bool(getattr(args, "ring_first", False)) or args.action == "authorize-ring"
-        plan = plan_service(binding, settings, environ, read_text_env(binding.home, environ), ring_first=ring_first)
+        plan = plan_service(binding, settings, environ, read_text_settings(environ), ring_first=ring_first)
         if args.action == "check":
             if plan.speech_provider == "elevenlabs" or plan.speech_stt_provider == "elevenlabs":
                 logger.info(
-                    "rtc_speech stage=check provider=%s stt_provider=%s key_status=%s",
+                    "rtc_speech stage=check provider=%s stt_provider=%s key_status=%s key_source=%s",
                     plan.speech_provider,
                     plan.speech_stt_provider,
                     plan.speech_key_status,
+                    plan.speech_key_source or "-",
                 )
             print("CONTROLLER_CHECK_OK (offline: configuration, files and separation only; nothing was contacted)")
             return 0
