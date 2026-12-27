@@ -91,7 +91,7 @@ def parse_join(event: dict, peer: Recipient, sfu: str, *, armed_ms: int, now_ms:
                       (timestamp + duration) / 1000)
 
 
-def room_changed(event: dict, allowed_users: set[str]) -> bool:
+def room_changed(event: dict, allowed_users: set[str], *, reject_invites: bool = False) -> bool:
     kind = event.get("type")
     if kind in ("m.room.encryption", "m.room.join_rules"):
         return True
@@ -100,7 +100,8 @@ def room_changed(event: dict, allowed_users: set[str]) -> bool:
     if kind == "m.room.member":
         key = event.get("state_key")
         membership = object_or_empty(event.get("content")).get("membership")
-        return (key in allowed_users and membership != "join") or (key not in allowed_users and membership == "join")
+        other_bad = ("join", "invite", "knock") if reject_invites else ("join",)
+        return (key in allowed_users and membership != "join") or (key not in allowed_users and membership in other_bad)
     return False
 
 

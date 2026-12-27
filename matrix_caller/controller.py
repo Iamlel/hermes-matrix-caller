@@ -25,7 +25,8 @@ from .bridge import BridgeError, BridgeRefused, BridgeReply, BridgeUnconfirmed, 
 from .config import Settings
 from .policy import REDIRECT_TEXT, InfoPolicy
 from .scheduled_calls import NoticeSink, ScheduledCalls
-from .speech.base import DigitRecognizer, GuardedSynthesizer, PromptPack, StreamingRecognizer, Synthesizer
+from .speech.base import (DigitRecognizer, GuardedSynthesizer, PromptPack, SpeechTruncated, StreamingRecognizer,
+                          Synthesizer)
 from .store import TERMINAL_STATES, CallRecord, CallStore, InvalidTransition
 from .transport.base import TRANSPORT_RATE, CallHandle, CallTransport
 from .verifier import CallerVerifier, Grant
@@ -80,7 +81,7 @@ class CallController:
                  stt_factory: Callable[[], StreamingRecognizer] | None, synth: Synthesizer | None,
                  info: InfoPolicy | None, bridge: OwnerBridge | None, clock: Callable[[], float] = time.time,
                  frame_pacing_s: float = 0.02, post_auth_guard_s: float = 0.5, poll_s: float = 0.2,
-                 digit_gap_s: float = 4.0, notice_sink: NoticeSink | None = None) -> None:
+                 digit_gap_s: float = 4.0, notice_sink: NoticeSink | None = None, realtime: Any = None) -> None:
         # Anything not explicitly labelled demo=False counts as a demo verifier: loopback only.
         if getattr(verifier, "demo", None) is not False and not getattr(transport, "is_loopback", False):
             raise ValueError("the demo auth rule may only drive the loopback transport, never a real call")
@@ -105,6 +106,8 @@ class CallController:
         self._live: dict[str, _Call] = {}
         self.scheduled = ScheduledCalls(store, settings, clock=clock)
         self.notice_sink = notice_sink
+        # Opt-in realtime speech scope (``realtime.RealtimeScope``); ``None`` keeps every hook below a no-op.
+        self._realtime = realtime
 
     # ── lifecycle ─────────────────────────────────────────────────────────────────────────────────
 
@@ -243,6 +246,9 @@ class CallController:
             call.phase = "closed"
             if call.grant is not None:
                 call.grant.revoke()
+            if self._realtime is not None:
+                with contextlib.suppress(Exception):
+                    await self._realtime.on_call_closed("stop")
             if call.stt is not None:
                 with contextlib.suppress(Exception):
                     await call.stt.close()
@@ -291,6 +297,9 @@ class CallController:
                 call.ended.set()
                 if call.grant is not None:
                     call.grant.revoke()
+                if self._realtime is not None:
+                    with contextlib.suppress(Exception):
+                        self._realtime.on_revoked_nowait("revoked" if revoked else "ended")
                 return
 
     async def _route_audio(self, call: _Call) -> None:
@@ -411,6 +420,13 @@ class CallController:
             return "failed"
         if not self._authorized(call) or self._stop_status(call) is not None:
             return self._stop_status(call) or "max_duration"
+        if self._realtime is not None and call.grant is not None:
+            # Bound to this call's own grant and the same per-frame liveness check as playback; the scope never
+            # exists before the grant, and the input gate uses the controller's own post-auth guard instant.
+            with contextlib.suppress(Exception):
+                await self._realtime.on_granted(call.grant, call_id=call.rec.call_id,
+                                                connection_id=call.handle.connection_id,
+                                                alive=lambda: self._authorized(call), not_before=lambda: call.open_at)
         call.stt = self._stt()
         await call.stt.start()
         call.vad = EnergyVAD(rate=call.stt.sample_rate)
@@ -555,6 +571,7 @@ class CallController:
         call.speaking = True
         played = total = 0
         interrupted = False
+        truncated_at: int | None = None
         lead = _PLAYBACK_LEAD_FRAMES * self.frame_pacing_s
         started = time.monotonic()
         next_frame: float | None = None  # the schedule starts at the first send
@@ -578,6 +595,9 @@ class CallController:
                         break
                 if interrupted or call.ended.is_set():
                     break
+        except SpeechTruncated as exc:  # only streaming synthesizers raise it: stopped after audio, no replay
+            interrupted = True
+            truncated_at = exc.heard_chars
         finally:
             call.speaking = False
             with contextlib.suppress(Exception):
@@ -588,7 +608,10 @@ class CallController:
             return False, len(text) if played else 0, False
         by_fraction = int(len(text) * played / max(total, 1))
         by_time = int((time.monotonic() - started) * _SPOKEN_CHARS_PER_S) if self.frame_pacing_s else by_fraction
-        return False, min(len(text), by_fraction, max(by_time, 0)), True
+        heard = min(len(text), by_fraction, max(by_time, 0))
+        if truncated_at is not None:
+            heard = min(heard, truncated_at)
+        return False, heard, True
 
     async def _play(self, call: _Call, pcm: bytes, rate: int, stop: Callable[[], bool] | None = None) -> None:
         next_frame = time.monotonic()

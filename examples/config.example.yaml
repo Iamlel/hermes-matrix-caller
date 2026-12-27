@@ -22,10 +22,14 @@ plugins:
             rtc_mode: native
         # Opt-in calling by exact room ID (optional, off here).
         # To enable: set enabled: true for one or more private encrypted non-federating 1:1 rooms listed in
-        # MATRIX_ALLOWED_ROOMS and in room.json (v2 for one room, v3 for multiple rooms).
+        # MATRIX_ALLOWED_ROOMS and in room.json (v2 for one room, v3 for multiple rooms, v4 with auto_rooms).
         eligible_rooms:
           - room_id: "!call-media-room:example.org"
             enabled: false
+        # Optional automatic call rooms (default false). Requires room.json v4 ("auto_rooms": true).
+        # Allows owner-initiated inbound calls in any qualifying 1:1 private Megolm room; cron routes and
+        # bot-first rings stay limited to eligible_rooms.
+        auto_rooms: false
         ring:
           enabled: false
           request_ttl_s: 90
@@ -50,6 +54,9 @@ plugins:
           provider: local
           # stt_provider: local (default, Vosk) or elevenlabs (post-auth STT only; pre-auth digits ALWAYS stay local)
           stt_provider: local
+          # realtime: off (default) or on (experimental): stream post-auth synthesis sentence by sentence with
+          # barge-in cancellation and a non-blocking cloud-STT feed; same providers, Hermes still writes replies
+          realtime: "off"
           prompt_pack_dir: speech/prompts
           vosk_model_dir: speech/vosk-model
           espeak_root: speech/espeak

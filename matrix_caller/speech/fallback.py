@@ -32,6 +32,7 @@ __all__ = [
     "CloudFallbackSTT",
     "CloudFallbackTTS",
     "SpeechKeyError",
+    "build_cloud_synthesizer",
     "build_stt_factory",
     "build_synthesizer",
     "collect_pcm",
@@ -223,6 +224,20 @@ class CloudFallbackTTS:
             yield resample(chunk, self._local.sample_rate, self.sample_rate)
 
 
+def build_cloud_synthesizer(*, voice_id: str,
+                            key_loader: Callable[[], str] | None = None) -> ElevenLabsStreamTTS | None:
+    """Configure streaming post-auth TTS using the same scoped resolver as buffered TTS."""
+    try:
+        key = _load_key(key_loader)
+        return ElevenLabsStreamTTS(key, voice_id)
+    except SpeechKeyError as exc:
+        logger.info("rtc_speech stage=configure outcome=local_fallback reason=%s", exc.reason)
+        return None
+    except (ValueError, ElevenLabsError):
+        logger.info("rtc_speech stage=configure outcome=local_fallback reason=%s", "invalid_config")
+        return None
+
+
 def build_synthesizer(local: Synthesizer, *, provider: str, voice_id: str,
                       key_loader: Callable[[], str] | None = None) -> Synthesizer:
     """Build the configured post-auth synthesizer, failing open to ``local`` when ElevenLabs cannot be configured.
@@ -233,16 +248,8 @@ def build_synthesizer(local: Synthesizer, *, provider: str, voice_id: str,
         return local
     if provider != "elevenlabs":
         raise ValueError("unsupported speech provider")
-    try:
-        key = _load_key(key_loader)
-        primary = ElevenLabsStreamTTS(key, voice_id)
-    except SpeechKeyError as exc:
-        logger.info("rtc_speech stage=configure outcome=local_fallback reason=%s", exc.reason)
-        return local
-    except (ValueError, ElevenLabsError):
-        logger.info("rtc_speech stage=configure outcome=local_fallback reason=%s", "invalid_config")
-        return local
-    return CloudFallbackTTS(primary, local)
+    primary = build_cloud_synthesizer(voice_id=voice_id, key_loader=key_loader)
+    return CloudFallbackTTS(primary, local) if primary is not None else local
 
 
 def _stt_fallback_reason(primary: Any, exc: Exception | None = None) -> str:
@@ -394,6 +401,7 @@ def build_stt_factory(
     stt_provider: str,
     language_code: str | None = None,
     key_loader: Callable[[], str] | None = None,
+    wrap_primary: Callable[[StreamingRecognizer], StreamingRecognizer] | None = None,
 ) -> Callable[[], StreamingRecognizer]:
     """Build the post-auth STT factory, failing open to ``local_factory`` when ElevenLabs cannot be configured.
 
@@ -417,6 +425,8 @@ def build_stt_factory(
         except (ValueError, ElevenLabsError):
             logger.info("rtc_speech stage=stt_configure outcome=local_fallback reason=%s", "invalid_config")
             return local
+        if wrap_primary is not None:
+            primary = wrap_primary(primary)
         return CloudFallbackSTT(primary, local)
 
     return _factory

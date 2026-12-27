@@ -24,6 +24,7 @@ _ROOM = re.compile(r"![!-~]{1,254}", re.ASCII)
 _DEVICE = re.compile(r"[A-Za-z0-9._-]{1,128}", re.ASCII)
 _V2_KEYS = {"version", "room_id", "bot", "owner"}
 _V3_KEYS = {"version", "rooms", "bot", "owner"}
+_V4_KEYS = {"version", "rooms", "bot", "owner", "auto_rooms"}
 _OWNER_MEMBER_KEYS = frozenset({
     "application", "call_id", "scope", "device_id", "membershipID",
     "created_ts", "expires", "focus_active", "foci_preferred",
@@ -138,7 +139,8 @@ def _canonical(value: Any) -> bytes:
 class RoomAssignmentV2:
     """One room assignment. ``version`` 1 is the legacy pinned-device file (``owner_master_key`` is ``None`` and
     ``owner_device_id`` is the pinned device); version 2 trusts the owner's cross-signed devices in one room;
-    version 3 trusts the owner's cross-signed devices across an explicit list of opted-in rooms."""
+    version 3 trusts the owner's cross-signed devices across an explicit list of opted-in rooms; version 4 adds
+    ``auto_rooms: true`` to also allow unlisted rooms that pass the full live room checks."""
 
     version: int
     room_id: str
@@ -151,13 +153,19 @@ class RoomAssignmentV2:
     profile: RtcProfile
     devices: Mapping[str, str]
     room_ids: tuple[str, ...] = ()
+    auto_rooms: bool = False
 
     def __post_init__(self) -> None:
         if not self.room_ids:
             object.__setattr__(self, "room_ids", (self.room_id,))
 
+    def allows_room(self, room_id: str) -> bool:
+        if room_id in self.room_ids:
+            return True
+        return self.auto_rooms and isinstance(room_id, str) and _ROOM.fullmatch(room_id) is not None
+
     def sfu_room_for(self, room_id: str) -> str:
-        if room_id not in self.room_ids:
+        if not self.allows_room(room_id):
             raise ValueError("room is not in the assignment")
         return "native-" + hashlib.sha256(room_id.encode()).hexdigest()
 
@@ -167,13 +175,13 @@ class RoomAssignmentV2:
 
     def focus(self, room_id: str | None = None) -> dict[str, str]:
         target = self.room_id if room_id is None else room_id
-        if target not in self.room_ids:
+        if not self.allows_room(target):
             raise ValueError("room is not in the assignment")
         return {"type": "livekit", "livekit_service_url": self.profile.origin, "livekit_alias": target}
 
     def for_room(self, room_id: str) -> NativeRoom:
         """One assigned room with the bot's pinned device mapping (used for ``join_content``)."""
-        if room_id not in self.room_ids:
+        if not self.allows_room(room_id):
             raise ValueError("room is not in the assignment")
         return NativeRoom(room_id, self.devices, self.profile)
 
@@ -181,7 +189,7 @@ class RoomAssignmentV2:
                          room_id: str | None = None) -> NativeRoom:
         """The unchanged two-device room ``native_rtc.join_expiry`` validates against."""
         target = self.room_id if room_id is None else room_id
-        if (target not in self.room_ids or self.owner_user_id is None or self.bot_user_id is None
+        if (not self.allows_room(target) or self.owner_user_id is None or self.bot_user_id is None
                 or self.bot_device_id is None or not isinstance(owner_device_id, str)
                 or not _DEVICE.fullmatch(owner_device_id)):
             raise ValueError("assignment does not name an owner and a bot")
@@ -190,8 +198,8 @@ class RoomAssignmentV2:
 
 
 def load_assignment(path: str | Path, profile: RtcProfile, *, owner_user_id: str | None = None) -> RoomAssignmentV2:
-    """Read ``room.json`` (v1, v2, or v3). A v1 file does not say who is the owner; pass ``owner_user_id`` to resolve
-    the owner and bot roles from it."""
+    """Read ``room.json`` (v1, v2, v3, or v4). A v1 file does not say who is the owner; pass ``owner_user_id`` to
+    resolve the owner and bot roles from it."""
     if not isinstance(profile, RtcProfile):
         raise TypeError("native room requires a validated RtcProfile")
     raw = Path(path).read_bytes()
@@ -199,6 +207,7 @@ def load_assignment(path: str | Path, profile: RtcProfile, *, owner_user_id: str
     if not isinstance(data, dict):
         raise ValueError("invalid native room assignment")
     version = data.get("version") if type(data.get("version")) is int else None
+    auto_rooms = False
     if version == 1:
         room = NativeRoom.read(path, profile)
         owner = bot = None
@@ -217,9 +226,14 @@ def load_assignment(path: str | Path, profile: RtcProfile, *, owner_user_id: str
         if not isinstance(room_id, str) or not _ROOM.fullmatch(room_id):
             raise ValueError("invalid native room id")
         rooms = (room_id,)
-    elif version == 3:
-        if set(data) != _V3_KEYS:
+    elif version in (3, 4):
+        expected_keys = _V3_KEYS if version == 3 else _V4_KEYS
+        if set(data) != expected_keys:
             raise ValueError("invalid native room assignment version")
+        if version == 4:
+            if data["auto_rooms"] is not True:
+                raise ValueError("invalid native room assignment version")
+            auto_rooms = True
         raw_rooms = data["rooms"]
         if (not isinstance(raw_rooms, list) or not 1 <= len(raw_rooms) <= 32
                 or any(not isinstance(r, str) or not _ROOM.fullmatch(r) for r in raw_rooms)):
@@ -249,7 +263,7 @@ def load_assignment(path: str | Path, profile: RtcProfile, *, owner_user_id: str
     return RoomAssignmentV2(
         version, rooms[0], bot["user_id"], bot["device_id"], owner["user_id"], owner["master_key"], None,
         hashlib.sha256(_canonical(data)).hexdigest(), profile, MappingProxyType({bot["user_id"]: bot["device_id"]}),
-        room_ids=rooms)
+        room_ids=rooms, auto_rooms=auto_rooms)
 
 
 def room_policy_fingerprint(policy: Any, *, owner_user_id: str, owner_identity: str, bot_user_id: str,

@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
-from .config import EligibleRoom, Recipient, Settings
+from .config import _ROOM, EligibleRoom, Recipient, Settings
 from .origin import OriginError, origin_room
 from .owner_trust import room_policy_fingerprint
 
-__all__ = ["bound_origin", "enabled_room_ids", "find_room", "policy_fingerprint", "recipient_identity"]
+__all__ = ["auto_eligible_room", "bound_origin", "enabled_room_ids", "find_room", "policy_fingerprint",
+           "recipient_identity"]
+
+
+def auto_eligible_room(room_id: str) -> EligibleRoom:
+    """Synthetic same-DM policy for an unlisted room checked live under ``auto_rooms``.
+
+    Uses the exact same fixed invariants as a listed ``EligibleRoom`` (``owner_and_bot``, ``origin_room``,
+    E2EE/invite-only/non-federating required). Fails closed on any malformed room ID.
+    """
+    if not isinstance(room_id, str) or _ROOM.fullmatch(room_id) is None:
+        raise OriginError("room_id_invalid")
+    return EligibleRoom(room_id, enabled=True)
 
 
 def enabled_room_ids(settings: Settings) -> list[str]:

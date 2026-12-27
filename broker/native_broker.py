@@ -1,6 +1,8 @@
 """Synapse module for session-bound OpenID and tailnet SFU admission in one native room."""
 
+import asyncio
 import base64
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import json
@@ -26,10 +28,18 @@ MAX_OPENID = 128
 NATIVE_PREFIX = "native-"
 STATE = StateFilter.from_types((("m.room.member", None), ("m.room.create", ""), ("m.room.join_rules", ""),
                                 ("m.room.encryption", ""), *((kind, None) for kind in MEMBER_EVENTS)))
+POLICY_STATE = StateFilter.from_types((("m.room.create", ""), ("m.room.join_rules", ""), ("m.room.encryption", "")))
 
 
 MASTER_KEY = re.compile(r"[A-Za-z0-9+/]{43}")
 DEVICE_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+ROOM_ID = re.compile(r"![!-~]{1,254}")
+MAX_DYNAMIC_SFU = 256
+MAX_UNLISTED_SCAN = 256
+UNLISTED_STATE_TIMEOUT_S = 0.5
+UNLISTED_LIVE_TIMEOUT_S = 5.0
+UNLISTED_LIVE_MISS_LIMIT = 3
+UNLISTED_SCAN_BUDGET_S = 2.0
 CALL_SUFFIX = "_m.call"
 OWNER_MEMBER_KEYS = frozenset({
     "application", "call_id", "scope", "device_id", "membershipID",
@@ -121,7 +131,8 @@ def owner_join_expiry(event, room, user, device, *, armed_ms, now_ms):
 
 class BrokerAssignment:
     """``room.json`` version 1 (two pinned devices), version 2 (bot device pin, owner master key pin, one room),
-    or version 3 (bot device pin, owner master key pin, list of opted-in rooms).
+    version 3 (bot device pin, owner master key pin, list of opted-in rooms), or version 4 (version 3 plus
+    ``"auto_rooms": true`` to also allow unlisted rooms that pass the full live checks).
 
     ``revision`` is the SHA-256 of the canonical JSON of the whole file; ``rtc_scope`` computes the same value, so
     the proxy and this module agree on exactly one assignment."""
@@ -132,24 +143,34 @@ class BrokerAssignment:
             raise ValueError("invalid native room assignment")
         self.revision = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         self.version = data.get("version") if type(data.get("version")) is int else None
+        self.auto_rooms = False
         if self.version == 1:
             self.native = NativeRoom.read(path)
             self.room_id, self.devices = self.native.room_id, self.native.devices
             self.room_ids = (self.room_id,)
             self.owner = self.bot = self.bot_device = self.owner_master_key = None
-        elif self.version in (2, 3):
-            expected_keys = {"version", "room_id", "bot", "owner"} if self.version == 2 else {"version", "rooms", "bot", "owner"}
+        elif self.version in (2, 3, 4):
+            if self.version == 2:
+                expected_keys = {"version", "room_id", "bot", "owner"}
+            elif self.version == 3:
+                expected_keys = {"version", "rooms", "bot", "owner"}
+            else:
+                expected_keys = {"version", "rooms", "bot", "owner", "auto_rooms"}
             if set(data) != expected_keys:
                 raise ValueError("invalid native room assignment")
+            if self.version == 4:
+                if data["auto_rooms"] is not True:
+                    raise ValueError("invalid native room assignment")
+                self.auto_rooms = True
             if self.version == 2:
                 room = data["room_id"]
-                if not isinstance(room, str) or not re.fullmatch(r"![!-~]{1,254}", room):
+                if not isinstance(room, str) or not ROOM_ID.fullmatch(room):
                     raise ValueError("invalid native room or participant assignment")
                 rooms = (room,)
             else:
                 raw_rooms = data["rooms"]
                 if (not isinstance(raw_rooms, list) or not 1 <= len(raw_rooms) <= 32
-                        or any(not isinstance(r, str) or not re.fullmatch(r"![!-~]{1,254}", r) for r in raw_rooms)
+                        or any(not isinstance(r, str) or not ROOM_ID.fullmatch(r) for r in raw_rooms)
                         or len(set(raw_rooms)) != len(raw_rooms)
                         or any(a != b and b.startswith(a + ":") for a in raw_rooms for b in raw_rooms)):
                     raise ValueError("invalid native room or participant assignment")
@@ -177,10 +198,15 @@ class BrokerAssignment:
 
     @property
     def cross_signed(self):
-        return self.version in (2, 3)
+        return self.version in (2, 3, 4)
+
+    def allows_room(self, room_id):
+        if room_id in self.room_ids:
+            return True
+        return self.auto_rooms and isinstance(room_id, str) and ROOM_ID.fullmatch(room_id) is not None
 
     def sfu_room_for(self, room_id):
-        if room_id not in self.room_ids:
+        if not self.allows_room(room_id):
             raise ValueError("unknown native room")
         return "native-" + hashlib.sha256(room_id.encode()).hexdigest()
 
@@ -198,6 +224,8 @@ class BrokerAssignment:
     def lab_room(self, owner_device, room_id=None):
         """The unchanged two-device room ``join_expiry`` validates one candidate owner device against."""
         target = self.room_id if room_id is None else room_id
+        if not self.allows_room(target):
+            raise ValueError("unknown native room")
         if self.cross_signed:
             return NativeRoom(target, MappingProxyType({self.owner: owner_device, self.bot: self.bot_device}))
         return self.native
@@ -364,6 +392,17 @@ class Ticket:
     room_id: str | None = None
 
 
+def _policy_ok(state):
+    create, rules, encryption = (state.get((kind, "")) for kind in ("m.room.create", "m.room.join_rules", "m.room.encryption"))
+    return not (create is None or create.content.get("m.federate") is not False or rules is None
+                or rules.content.get("join_rule") != "invite" or encryption is None
+                or encryption.content.get("algorithm") != ROOM_ENCRYPTION)
+
+
+def _is_timeout_error(exc):
+    return isinstance(exc, TimeoutError) or type(exc).__name__ == "TimeoutError"
+
+
 class NativeBroker:
     def __init__(self, config, api):
         hs = api._hs
@@ -390,6 +429,9 @@ class NativeBroker:
         self.room_tickets = {rid: {} for rid in self.room.room_ids}
         self.epochs = {rid: None for rid in self.room.room_ids}
         self.cleanups = {rid: True for rid in self.room.room_ids}
+        self._dynamic_sfu_to_room = {}
+        self._dynamic_locks = {}
+        self._reconcile_misses = {}
         self.lock = DeferredLock()
         self.stock_openid = IdTokenServlet(hs)
         self.stock_transports = [transport for transport in hs.config.matrix_rtc.transports
@@ -409,6 +451,61 @@ class NativeBroker:
     def tickets(self):
         """Primary room's ticket map (exact v1/v2 single-room compatibility)."""
         return self.room_tickets[self.room.room_id]
+
+    @asynccontextmanager
+    async def _room_guard(self, room_id):
+        """Serialize listed rooms on ``self.lock`` and unlisted rooms on a per-room lock so reading or
+        reconciling an unlisted room never holds the global lock."""
+        if room_id in self.room.room_ids:
+            async with self.lock:
+                yield
+            return
+        entry = self._dynamic_locks.get(room_id)
+        if entry is None:
+            entry = [DeferredLock(), 0]
+            self._dynamic_locks[room_id] = entry
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and self._dynamic_locks.get(room_id) is entry:
+                self._dynamic_locks.pop(room_id, None)
+
+    async def _with_timeout(self, awaitable, timeout):
+        if self.reactor is not None:
+            return await ensureDeferred(awaitable).addTimeout(timeout, self.reactor)
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+
+    def _remember_dynamic_sfu(self, room_id):
+        if room_id in self.room.room_ids:
+            return
+        sfu_room = self.room.sfu_room_for(room_id)
+        self._dynamic_sfu_to_room.pop(sfu_room, None)
+        self._dynamic_sfu_to_room[sfu_room] = room_id
+        if len(self._dynamic_sfu_to_room) > MAX_DYNAMIC_SFU:
+            for old_sfu, old_rid in list(self._dynamic_sfu_to_room.items()):
+                if old_rid not in self.room_tickets and not self.cleanups.get(old_rid):
+                    self._dynamic_sfu_to_room.pop(old_sfu, None)
+                    if len(self._dynamic_sfu_to_room) <= MAX_DYNAMIC_SFU:
+                        break
+
+    def _room_for_sfu(self, sfu_room):
+        room_id = self.room.room_for_sfu(sfu_room)
+        if room_id is None and self.room.auto_rooms:
+            room_id = self._dynamic_sfu_to_room.get(sfu_room)
+        return room_id
+
+    async def _unlisted_candidate_rooms(self):
+        if not self.room.auto_rooms:
+            return []
+        owner_rooms = await self._with_timeout(self.store.get_rooms_for_user(self.room.owner), UNLISTED_STATE_TIMEOUT_S)
+        bot_rooms = await self._with_timeout(self.store.get_rooms_for_user(self.room.bot), UNLISTED_STATE_TIMEOUT_S)
+        shared = {rid for rid in (set(owner_rooms) & set(bot_rooms))
+                  if isinstance(rid, str) and ROOM_ID.fullmatch(rid) is not None}
+        listed = set(self.room.room_ids)
+        return sorted(shared - listed)
 
     async def owner_device_trusted(self, device):
         """Version 2/3: ``device`` is a live device of the owner whose keys chain to the pinned master key
@@ -471,21 +568,37 @@ class NativeBroker:
         if result != {"revision": self.room.revision}:
             raise denied()
 
-    async def room_snapshot(self, room_id=None):
+    async def room_snapshot(self, room_id=None, *, _mode_checked=False, state_timeout=None):
         target = self.room.room_id if room_id is None else room_id
-        if target not in self.room.room_ids:
+        if not self.room.allows_room(target):
             return None, Calls()
-        await self.require_room_mode()
-        state = await self.state.get_current_state(target, STATE)
-        create, rules, encryption = (state.get((kind, "")) for kind in ("m.room.create", "m.room.join_rules", "m.room.encryption"))
-        if (create is None or create.content.get("m.federate") is not False or rules is None
-                or rules.content.get("join_rule") != "invite" or encryption is None
-                or encryption.content.get("algorithm") != ROOM_ENCRYPTION):
+        if not _mode_checked:
+            await self.require_room_mode()
+        is_unlisted = self.room.auto_rooms and target not in self.room.room_ids
+        if is_unlisted:
+            timeout = UNLISTED_LIVE_TIMEOUT_S if state_timeout is None else state_timeout
+            start = time.monotonic()
+            policy_state = await self._with_timeout(self.state.get_current_state(target, POLICY_STATE), timeout)
+            if not _policy_ok(policy_state):
+                return None, Calls()
+            remaining = timeout - (time.monotonic() - start)
+            if remaining <= 0:
+                raise TimeoutError("unlisted room state timeout")
+            state = await self._with_timeout(self.state.get_current_state(target, STATE), remaining)
+        else:
+            state = await self.state.get_current_state(target, STATE)
+        if not _policy_ok(state):
             return None, Calls()
         joined = {key: event.event_id for (kind, key), event in state.items()
                   if kind == "m.room.member" and event.content.get("membership") == "join"}
         if set(joined) != self.room.users:
             return None, Calls()
+        if is_unlisted:
+            # Safest policy for unlisted auto rooms: refuse when any third user has a pending invite or knock.
+            if any(kind == "m.room.member" and key not in self.room.users
+                   and event.content.get("membership") in ("invite", "knock")
+                   for (kind, key), event in state.items()):
+                return None, Calls()
         calls, devices = {}, {}
         if self.room.cross_signed:
             owner, bot = self.room.owner, self.room.bot
@@ -577,16 +690,27 @@ class NativeBroker:
                 raise
 
     async def reconcile(self):
+        result = None
         try:
             async with self.lock:
-                return await self.reconcile_locked()
+                result = await self.reconcile_locked()
         except Exception as exc:
             LOGGER.warning("Native RTC reconciliation unavailable (%s)", type(exc).__name__)
-            return None
+        if self.room.auto_rooms:
+            dynamic = [rid for rid in list(dict.fromkeys([*self.room_tickets, *self.cleanups]))
+                       if rid not in self.room.room_ids]
+            for rid in dynamic:
+                try:
+                    async with self._room_guard(rid):
+                        if rid in self.room_tickets or self.cleanups.get(rid):
+                            await self.reconcile_locked(rid, background=True)
+                except Exception as exc:
+                    LOGGER.warning("Native RTC reconciliation unavailable for room (%s)", type(exc).__name__)
+        return result
 
-    async def reconcile_locked(self, room_id=None):
+    async def reconcile_locked(self, room_id=None, *, background=False):
         if room_id is None:
-            if len(self.room.room_ids) == 1:
+            if len(self.room.room_ids) == 1 and not self.room.auto_rooms:
                 return await self.reconcile_locked(self.room.room_id)
             for rid in self.room.room_ids:
                 try:
@@ -594,6 +718,22 @@ class NativeBroker:
                 except Exception as exc:
                     LOGGER.warning("Native RTC reconciliation unavailable for room (%s)", type(exc).__name__)
             return None
+        is_dynamic = room_id not in self.room.room_ids
+        if is_dynamic:
+            if not self.room.allows_room(room_id):
+                return None, Calls()
+            if room_id not in self.room_tickets and not self.cleanups.get(room_id):
+                epoch, calls = await self.room_snapshot(room_id)
+                if epoch is None:
+                    return None, Calls()
+                self.room_tickets[room_id] = {}
+                self.epochs[room_id] = epoch
+                self.cleanups[room_id] = False
+                self._remember_dynamic_sfu(room_id)
+                return epoch, calls
+            self.room_tickets.setdefault(room_id, {})
+            self.epochs.setdefault(room_id, None)
+            self.cleanups.setdefault(room_id, False)
         tickets = self.room_tickets[room_id]
         promoted = {}
         try:
@@ -622,13 +762,26 @@ class NativeBroker:
                                 break
                             promoted[user] = Ticket(
                                 ticket.session, ticket.expires, ticket.fingerprint, epoch, calls[user], room_id=room_id)
-        except Exception:
+        except Exception as exc:
+            if is_dynamic and background and bool(tickets) and _is_timeout_error(exc):
+                misses = self._reconcile_misses.get(room_id, 0) + 1
+                if misses < UNLISTED_LIVE_MISS_LIMIT:
+                    self._reconcile_misses[room_id] = misses
+                    LOGGER.warning("Native RTC unlisted room check timed out (miss=%d/%d)",
+                                   misses, UNLISTED_LIVE_MISS_LIMIT)
+                    return self.epochs[room_id], Calls()
+            self._reconcile_misses.pop(room_id, None)
             tickets.clear()
             self.epochs[room_id] = None
             self.cleanups[room_id] = True
             await self.remove_room(room_id)
             self.cleanups[room_id] = False
+            if is_dynamic:
+                self.room_tickets.pop(room_id, None)
+                self.epochs.pop(room_id, None)
+                self.cleanups.pop(room_id, None)
             raise
+        self._reconcile_misses.pop(room_id, None)
         if invalid:
             tickets.clear()
             self.epochs[room_id] = epoch
@@ -638,6 +791,11 @@ class NativeBroker:
         if self.cleanups[room_id]:
             await self.remove_room(room_id)
             self.cleanups[room_id] = False
+        if is_dynamic and not tickets and not self.cleanups[room_id]:
+            self.room_tickets.pop(room_id, None)
+            self.epochs.pop(room_id, None)
+            self.cleanups.pop(room_id, None)
+            self._reconcile_misses.pop(room_id, None)
         return epoch, calls
 
     async def issue_openid(self, request, user, *, diagnostic):
@@ -658,16 +816,58 @@ class NativeBroker:
         matched = []
         conflicting_device = False
         valid_room_exists = False
-        for rid in self.room.room_ids:
-            epoch, calls = await self.room_snapshot(rid)
-            if epoch is not None:
-                valid_room_exists = True
-            member_event_id = calls.get(session.user)
-            if member_event_id:
-                if epoch is not None and calls.devices.get(session.user) == session.device:
-                    matched.append((rid, epoch, member_event_id))
-                else:
-                    conflicting_device = True
+        if self.room.auto_rooms:
+            await self.require_room_mode()
+            for rid in self.room.room_ids:
+                epoch, calls = await self.room_snapshot(rid, _mode_checked=True)
+                if epoch is not None:
+                    valid_room_exists = True
+                member_event_id = calls.get(session.user)
+                if member_event_id:
+                    if epoch is not None and calls.devices.get(session.user) == session.device:
+                        matched.append((rid, epoch, member_event_id))
+                    else:
+                        conflicting_device = True
+            try:
+                unlisted_rooms = await self._unlisted_candidate_rooms()
+            except Exception as exc:
+                LOGGER.warning("Native RTC unlisted room discovery unavailable (%s)", type(exc).__name__)
+                unlisted_rooms = []
+            if len(unlisted_rooms) > MAX_UNLISTED_SCAN:
+                LOGGER.warning("Native RTC unlisted room scan capped (skipped=%d)",
+                               len(unlisted_rooms) - MAX_UNLISTED_SCAN)
+                unlisted_rooms = unlisted_rooms[:MAX_UNLISTED_SCAN]
+            deadline = time.monotonic() + UNLISTED_SCAN_BUDGET_S
+            for rid in unlisted_rooms:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    LOGGER.warning("Native RTC unlisted room scan budget exhausted")
+                    break
+                try:
+                    epoch, calls = await self.room_snapshot(
+                        rid, _mode_checked=True, state_timeout=min(UNLISTED_STATE_TIMEOUT_S, remaining))
+                except Exception as exc:
+                    LOGGER.warning("Native RTC unlisted room check skipped (%s)", type(exc).__name__)
+                    continue
+                if epoch is not None:
+                    valid_room_exists = True
+                member_event_id = calls.get(session.user)
+                if member_event_id:
+                    if epoch is not None and calls.devices.get(session.user) == session.device:
+                        matched.append((rid, epoch, member_event_id))
+                    else:
+                        conflicting_device = True
+        else:
+            for rid in self.room.room_ids:
+                epoch, calls = await self.room_snapshot(rid)
+                if epoch is not None:
+                    valid_room_exists = True
+                member_event_id = calls.get(session.user)
+                if member_event_id:
+                    if epoch is not None and calls.devices.get(session.user) == session.device:
+                        matched.append((rid, epoch, member_event_id))
+                    else:
+                        conflicting_device = True
         if conflicting_device or len(matched) > 1:
             raise diagnostic.refuse("no_current_member_session")
         if len(matched) == 1:
@@ -714,7 +914,7 @@ class NativeBroker:
         if "member_id" in data and (not isinstance(data["member_id"], str) or not 0 < len(data["member_id"]) <= 256):
             raise diagnostic.refuse("bad_member_id")
         room_id = data["room"]
-        if room_id not in self.room.room_ids:
+        if not self.room.allows_room(room_id):
             raise diagnostic.refuse("room_mismatch")
         openid = data["openid_token"]
         if not isinstance(openid, dict) or set(openid) != {"access_token", "expires_in", "matrix_server_name", "token_type"}:
@@ -740,7 +940,7 @@ class NativeBroker:
         if ticket.room_id is not None and ticket.room_id != room_id:
             raise diagnostic.refuse("room_mismatch")
         try:
-            async with self.lock:
+            async with self._room_guard(room_id):
                 diagnostic.kind = "room_epoch"
                 epoch, calls = await self.reconcile_locked(room_id)
                 if epoch is None:
@@ -788,11 +988,28 @@ class NativeBroker:
                 token = self.sign(identity(session.user, session.device), {"roomJoin": True, "room": sfu_room,
                                   "canPublish": True, "canSubscribe": True, "canPublishSources": ["microphone"],
                                   "canUpdateOwnMetadata": False, "canPublishData": False})
+                if room_id not in self.room_tickets:
+                    self.room_tickets[room_id] = {}
+                    self.epochs[room_id] = epoch
+                    self.cleanups[room_id] = False
                 self.room_tickets[room_id][session.user] = Ticket(
                     session, int(time.time()) + ISSUE_TTL, fingerprint(token), epoch, member_event_id, room_id=room_id)
+                self._remember_dynamic_sfu(room_id)
         except SynapseError:
+            if (room_id not in self.room.room_ids
+                    and not self.room_tickets.get(room_id)
+                    and not self.cleanups.get(room_id)):
+                self.room_tickets.pop(room_id, None)
+                self.epochs.pop(room_id, None)
+                self.cleanups.pop(room_id, None)
             raise
         except Exception:
+            if (room_id not in self.room.room_ids
+                    and not self.room_tickets.get(room_id)
+                    and not self.cleanups.get(room_id)):
+                self.room_tickets.pop(room_id, None)
+                self.epochs.pop(room_id, None)
+                self.cleanups.pop(room_id, None)
             raise SynapseError(503, "RTC admission unavailable") from None
         request.setHeader(b"Cache-Control", b"no-store")
         diagnostic.kind = "issued"
@@ -808,11 +1025,13 @@ class NativeBroker:
         claims = self.claims(token)
         sfu_room = claims["video"]["room"]
         if sfu_room.startswith(NATIVE_PREFIX):
-            room_id = self.room.room_for_sfu(sfu_room)
+            room_id = self._room_for_sfu(sfu_room)
             if room_id is None:
                 raise diagnostic.refuse("room_mismatch")
-            async with self.lock:
-                tickets = self.room_tickets[room_id]
+            async with self._room_guard(room_id):
+                tickets = self.room_tickets.get(room_id)
+                if tickets is None:
+                    raise diagnostic.refuse("stale_or_unbound_ticket")
                 candidate = next((ticket for ticket in tickets.values()
                                   if identity(ticket.session.user, ticket.session.device) == claims["sub"]), None)
                 if candidate is not None:
@@ -822,6 +1041,7 @@ class NativeBroker:
                     epoch, _ = await self.reconcile_locked(room_id)
                 except Exception:
                     raise denied() from None
+                tickets = self.room_tickets.get(room_id) or {}
                 expected = next((ticket for ticket in tickets.values()
                                  if identity(ticket.session.user, ticket.session.device) == claims["sub"]), None)
                 if expected is not None:

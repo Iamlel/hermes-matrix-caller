@@ -2,7 +2,7 @@
 
 This directory contains the Synapse module and room-scope proxy that gate native MatrixRTC calls:
 
-- `native_broker.py` — Synapse module implementing session-bound OpenID issuance, cross-signing (MSC4153) device trust verification, multi-room `room.json` v1/v2/v3 assignment loading, `/sfu/get` LiveKit JWT minting, and `/admit` WebSocket admission + 2-second reconciliation.
+- `native_broker.py` — Synapse module implementing session-bound OpenID issuance, cross-signing (MSC4153) device trust verification, multi-room `room.json` v1/v2/v3/v4 assignment loading (including optional `auto_rooms: true` in v4), `/sfu/get` LiveKit JWT minting, and `/admit` WebSocket admission + 2-second reconciliation.
 - `native_rtc.py` — Standalone stdlib module loaded next to `native_broker.py` inside Synapse. Reads `MATRIX_CALLER_SERVER_NAME`, `MATRIX_CALLER_ORIGIN`, and `MATRIX_CALLER_SFU_URL` from the container environment (fails closed if unset).
 - `rtc_scope.py` — Standalone HTTP scope proxy excluding native-assigned Matrix rooms from the stock scoped JWT route and serving `/mode` revision checks.
 

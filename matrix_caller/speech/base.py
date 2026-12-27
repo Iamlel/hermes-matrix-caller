@@ -9,8 +9,18 @@ from typing import Protocol
 from ..audio import AudioFormatError, read_wav
 from ..policy import InfoPolicy, SpeechVerdict
 
-__all__ = ["DigitRecognizer", "GuardedSynthesizer", "PromptPack", "PromptPackError", "StreamingRecognizer",
-           "Synthesizer"]
+__all__ = ["DigitRecognizer", "GuardedSynthesizer", "PromptPack", "PromptPackError", "SpeechTruncated",
+           "StreamingRecognizer", "Synthesizer"]
+
+
+class SpeechTruncated(Exception):
+    """Raised by a streaming synthesizer when a reply stopped after audio had already played (provider fault
+    or stall mid-reply). ``heard_chars`` is a lower bound on the characters the caller heard. The controller
+    records the reply as interrupted with that prefix; it never replays. Legacy synthesizers never raise it."""
+
+    def __init__(self, heard_chars: int = 0) -> None:
+        super().__init__("speech truncated")
+        self.heard_chars = max(0, int(heard_chars))
 
 
 class Synthesizer(Protocol):

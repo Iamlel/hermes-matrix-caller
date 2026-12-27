@@ -12,7 +12,7 @@ Scope is intentionally **1:1 owner-only** in explicitly opted-in rooms (by exact
 
 ## Security Model
 
-- **Owner-only, opt-in per exact room ID**: every opted-in room must appear in `eligible_rooms` (enabled), `MATRIX_ALLOWED_ROOMS`, and `room.json` (`version: 2` for one room, `version: 3` for multiple rooms). Every room is checked live for exact members `{owner, bot}`, `m.federate: false`, `join_rule: invite`, and `m.megolm.v1.aes-sha2`.
+- **Owner-only, opt-in per exact room ID (with optional `auto_rooms`)**: by default, every opted-in room must appear in `eligible_rooms` (enabled), `MATRIX_ALLOWED_ROOMS`, and `room.json` (`version: 2` for one room, `version: 3` for multiple rooms). Optional `auto_rooms: true` (with `room.json` `version: 4`) also admits owner-initiated inbound calls in any unlisted room that passes the exact same live checks at call time (exact joined members `{owner, bot}` with no pending-invited third user, `m.federate: false`, `join_rule: invite`, `m.megolm.v1.aes-sha2`, cross-signed owner device, and pinned bot device). Scheduled cron routes and bot-first rings stay strictly limited to `eligible_rooms`.
 - **Caller verification before any private context**: every call (outbound or inbound) must pass the mental-math challenge (`matrix_caller_verifier`; the rule is the private secret named by `auth.rule_env`, resolved through Hermes's `get_secret` as described under "Caller-check rule lookup", never written to config files). Without a configured non-demo verifier (`auth.verifier: none`), every call fails closed as `auth_failed`.
 - **Pre-auth audio stays 100% local (no cloud before auth)**: pre-auth prompts use local pre-generated PCM clips and pre-auth spoken answers always run through the local Vosk digit recognizer (`VoskDigitRecognizer`). No audio or transcript leaves the host before caller verification succeeds.
 - **Read-only voice policy**: while a call is live (or a voice admission is pending), `pre_tool_call` blocks destructive actions, shell/code/browser execution, sending/posting as the user, spending, account/security changes, and sensitive disclosures.
@@ -107,12 +107,71 @@ Key operational requirements:
 - **UDP media relay must be running**: LiveKit listens on `127.0.0.1:17882/udp`; no call audio will flow unless `infra/rtc_udp_proxy.py` (or the systemd user unit in `infra/systemd/matrix-caller-udp-relay.service.example` with `loginctl enable-linger`) is running on the host.
 - **Cross-signed owner devices**: verify every owner phone/browser device under your account's cross-signing master key before expecting rings or inbound answers.
 
+## Choosing call rooms
+
+### Explicit room list (default: one room)
+
+A fresh install only places and accepts calls in the rooms listed explicitly in `eligible_rooms` (by default, the single owner DM room) and mirrored in `room.json` (`version: 2` for one room, `version: 3` for multiple rooms). With `auto_rooms` omitted or `false`, no unlisted room is ever watched or admitted by the controller or the Synapse broker.
+
+### Optional automatic call rooms (`auto_rooms`)
+
+Set `auto_rooms: true` (requires `ring.inbound: true`, enforced at config load) in `config.yaml` and use `room.json` `version: 4` to also accept **owner-initiated inbound calls** in any unlisted room the bot is joined to that, live at call time, passes every check a listed room passes:
+
+- Joined members are **exactly `{owner, bot}`**, and for **unlisted auto rooms** (any room that is not an enabled listed room) **no third user has a pending invite (or knock)** (`m.room.member` with `membership: invite` or `knock` is refused; enabled listed rooms keep the existing explicit-list behaviour).
+- Room encryption is `m.room.encryption` with `algorithm: m.megolm.v1.aes-sha2`.
+- Room join rule is `join_rule: invite` (public and knock rooms are refused).
+- Room federation is disabled (`m.federate: false` in `m.room.create`).
+- Owner device is cross-signed under the pinned master key (`master -> self_signing -> device`), and the bot device matches its strict device + token pin.
+
+Auto rooms do **not** depend on Matrix Utils or `/newroom` (there is no shared room list). Every check runs live against Matrix / Synapse state; if a room stops qualifying (someone joins or is invited, encryption turns off, or join rules change), it is refused at the next check and any active SFU ticket is evicted. Non-qualifying rooms (such as group rooms) are skipped independently without blocking qualifying rooms or causing a watcher refusal loop. On each OpenID request, the broker scans up to **256** shared unlisted rooms (in room-ID order, checking cheap create/join-rule/encryption state first); any unlisted rooms beyond 256 are skipped fail-closed and logged as `Native RTC unlisted room scan capped (skipped=N)`.
+
+**What `auto_rooms` does NOT widen:**
+- **Who can call & which devices**: still only the pinned owner (cross-signed device) and pinned bot device.
+- **Ring budget & caller verification**: unchanged; every inbound call still runs the local caller-check verifier before any Hermes context is opened, and its context scope stays `origin_room` (the room the call happened in).
+- **Scheduled cron routes and bot-first rings**: stay **strictly limited to `eligible_rooms`**. Cron routes and `call_me_matrix` bot-first rings always reject unlisted rooms even when `auto_rooms: true`.
+- **Where Hermes replies to text**: `MATRIX_ALLOWED_ROOMS` only affects where Hermes's text gateway replies to text. The controller's env copy of `MATRIX_ALLOWED_ROOMS` is checked only at startup against the explicit `eligible_rooms` list (proving text-gateway separation); it is **not** required to list auto rooms for calls to be admitted. (Note: an inbound call attaches to that room's `origin_room` conversation in Hermes's read-only `sessions/sessions.json` index, so the room still needs an existing Hermes session there.)
+- **Call power level still required**: every room where you start a call — listed or auto — must allow `org.matrix.msc3401.call.member` at power level `0` (`power_level_content_override: {"invite": 50, "events": {"org.matrix.msc3401.call.member": 0}}`), or Element X will hang on "Connecting...".
+
+**Exact `config.yaml` setting:**
+
+```yaml
+plugins:
+  entries:
+    matrix-caller:
+      settings:
+        eligible_rooms:
+          - room_id: "!primary-dm:example.org"
+            enabled: true
+        auto_rooms: true
+        ring:
+          enabled: true
+          inbound: true
+```
+
+**Exact `room.json` version 4 example** (version 3 plus `"auto_rooms": true`):
+
+```json
+{
+  "version": 4,
+  "rooms": ["!primary-dm:example.org"],
+  "auto_rooms": true,
+  "bot": {"user_id": "@bot:example.org", "device_id": "BOTDEV"},
+  "owner": {"user_id": "@owner:example.org", "master_key": "<43-char-unpadded-base64-ed25519-pubkey>"}
+}
+```
+
+**How to turn `auto_rooms` off:**
+
+1. Set `auto_rooms: false` (or remove the key) in `~/.hermes/config.yaml` and restart `matrix-caller-controller`.
+2. Switch `room.json` back to `"version": 3` (removing `"auto_rooms": true`), recreate `synapse` and `rtc-scope`, and reload nginx (`docker compose -f infra/compose.yaml -f infra/compose.native.yaml --profile rtc exec proxy nginx -s reload`).
+
 ## Configuration Reference
 
 See [plugin.yaml](plugin.yaml) for the full schema and [examples/config.example.yaml](examples/config.example.yaml) for a complete `example.org` template. Summary of `plugins.entries.matrix-caller.settings`:
 
-- `recipients` / `default_recipient`: enrolled owner MXID, primary room ID, `rtc_mode: native`, and either `owner_master_key` (43-char unpadded base64 Ed25519 master key for `room.json` v2/v3) or `device_id` (legacy v1, mutually exclusive).
+- `recipients` / `default_recipient`: enrolled owner MXID, primary room ID, `rtc_mode: native`, and either `owner_master_key` (43-char unpadded base64 Ed25519 master key for `room.json` v2/v3/v4) or `device_id` (legacy v1, mutually exclusive).
 - `eligible_rooms`: list of `{room_id, enabled}` entries for opt-in calling by exact room ID. Every enabled room must also appear in the text gateway's `MATRIX_ALLOWED_ROOMS` (copied into the controller environment, see above) and in `room.json`.
+- `auto_rooms`: boolean (default `false`). When `true` (requires `ring.inbound: true` and `room.json` v4 with `"auto_rooms": true`), also allows owner-initiated inbound calls in any unlisted room that passes the full live 1:1 private Megolm checks, including refusing pending third-party invites/knocks on unlisted rooms (up to 256 shared unlisted rooms scanned per broker OpenID request; see "Choosing call rooms" above). Cron routes and bot-first rings stay limited to `eligible_rooms`.
 - `ring`: durable bot-first ringing (`enabled`, `request_ttl_s`, `max_per_hour`, `max_per_day`, `decline_cooldown_s`) and owner-initiated calling (`inbound: true`).
 - `rtc`: `server_name`, `origin` (`https://...`), `sfu_url` (`wss://.../livekit/sfu`), `assignment_file` (relative to the Hermes profile home, e.g. `rtc-native/room.json`).
 - `auth`: `verifier: mental_math`, `mode: env`, `rule_env: MATRIX_CALLER_AUTH_RULE` (the secret's name; see "Caller-check rule lookup" above), `inputs`, `answer_digits`, `max_attempts`. Never put the rule itself in `config.yaml`.
@@ -120,6 +179,7 @@ See [plugin.yaml](plugin.yaml) for the full schema and [examples/config.example.
   - Local runtime directories (relative to profile home): `prompt_pack_dir`, `vosk_model_dir`, `espeak_root`.
   - **You supply the local speech runtime.** `espeak_root` must hold an eSpeak NG install tree with `usr/bin/espeak-ng` and `usr/lib/x86_64-linux-gnu/espeak-ng-data` (the controller runs that binary as a child process with a fixed argument list); `vosk_model_dir` must hold a Vosk model; `prompt_pack_dir` must hold the pre-rendered WAV clips listed in `matrix_caller/speech/base.py` (`PromptPack.REQUIRED`). The `vosk` Python package, including its native library, comes from PyPI through the `vosk` extra (`>=0.3.45,<0.4`). This repository ships no binaries or models, does not download, build or pin eSpeak NG, a Vosk model or the clips, and names no source or checksum for them: obtain them from sources you trust. No command here renders the clips (`speech/espeak_local.py` has an unwired `prepare_prompts` helper).
   - Optional post-auth cloud speech: `provider: elevenlabs` (requires `voice_id`) for post-auth TTS and/or `stt_provider: elevenlabs` (optional `language_code`) for post-auth STT. The API key comes only from `ELEVENLABS_API_KEY` through Hermes's secret route (see "ElevenLabs key lookup" above; old key files are no longer read). Any missing/invalid key, network error, timeout, or quota failure **fails open to local eSpeak/Vosk** with a fixed metadata-only log code. Pre-auth digit recognition always stays local.
+  - Experimental, opt-in low-latency speech: `realtime: "on"` (default `"off"`). Uses the same configured providers and key; it adds no vendor and no dependency. After the whole Hermes reply has passed the speech guard, it is synthesized sentence by sentence and played as audio arrives, instead of after the whole reply has been synthesized. A caller barge-in, hangup, cancel or thread revoke stops the provider stream. Look-ahead is bounded (2 s of audio). A provider fault before any audio re-speaks the reply locally. A fault after audio stops the reply (no replay) and records it as interrupted. A cloud recognizer gets a non-blocking, bounded feed so network sends do not block the audio loop during normal streaming (switching to local recognition after a backlog overflow still awaits closing the provider socket, so a fully stalled uplink can still stall the audio loop or fail the call). Hermes still writes every reply, and the provider never sees tools, history or context. Offline-tested only: no live provider or handset latency has been measured.
 - `limits`: `ring_timeout_s`, `max_call_s`, `dedupe_window_s`.
 
 Validate configuration offline before starting the controller:
@@ -136,7 +196,7 @@ matrix-caller-controller check
   - `matrix_caller/service.py`: `hermes_cli.config.load_config_readonly` for reading profile configuration (`hermes_cli.config` is in Hermes v0.23.0's validator `_PUBLIC` list, though the symbol is not individually listed in public plugin docs; retained for exact profile/merge/interpolation parity).
   - `matrix_caller/speech/fallback.py` (`hermes_secret_getter`, called from `matrix_caller/service.py`): the public `agent.secret_scope.get_secret`, probed when the controller resolves the caller-check rule (`auth.mode: env`) and, only with cloud speech configured, `ELEVENLABS_API_KEY`. If that import or lookup fails on a Hermes host, the controller refuses to start for the rule and speech stays local for the key. Only with no Hermes `agent` package at all do the lookups read the controller's explicitly supplied environment.
   - `matrix_caller/policy.py` (consolidated for both `policy.py` and `service.py`): uses the documented public `agent.redact.redact_sensitive_text(force=True)` wrapped with fail-closed Bearer-residue scrubbing (note: Hermes v0.23.0's pinned validator `_PUBLIC` may still emit a lint warning on `agent.redact` even though `redact_sensitive_text(force=True)` is listed in the official plugin public API docs).
-- **What the controller reads and sends**: besides its own `bot.json` session and Olm store, the controller reads, read-only, the conversation's current session ID from Hermes's `sessions/sessions.json` routing index for owner-initiated inbound calls (an internal Hermes file whose format a Hermes release can change). It reads the profile's `config.yaml` through Hermes's `load_config_readonly`. As in any Hermes process, that loader also parses the profile's `.env` and `.op.env` to choose the config backend, can initialise missing parts of the profile home (folders, a default `SOUL.md`), and can write a config backup under `backups/config/`. Only `HERMES_CONFIG_BACKEND`, plus the address and credential of Hermes's remote config backend if the profile uses it, is placed in the controller's environment; the controller's own code opens no `.env` file. With `speech.provider: elevenlabs` or `speech.stt_provider: elevenlabs`, and only after the caller check passes, it streams the caller's audio to ElevenLabs for the rest of the call (bounded by `limits.max_call_s`) and sends the text of each spoken reply (at most 1,200 characters and 12 seconds per reply; longer or slower replies are spoken locally).
+- **What the controller reads and sends**: besides its own `bot.json` session and Olm store, the controller reads, read-only, the conversation's current session ID from Hermes's `sessions/sessions.json` routing index for owner-initiated inbound calls (an internal Hermes file whose format a Hermes release can change). It reads the profile's `config.yaml` through Hermes's `load_config_readonly`. As in any Hermes process, that loader also parses the profile's `.env` and `.op.env` to choose the config backend, can initialise missing parts of the profile home (folders, a default `SOUL.md`), and can write a config backup under `backups/config/`. Only `HERMES_CONFIG_BACKEND`, plus the address and credential of Hermes's remote config backend if the profile uses it, is placed in the controller's environment; the controller's own code opens no `.env` file. With `speech.provider: elevenlabs` or `speech.stt_provider: elevenlabs`, and only after the caller check passes, it streams the caller's audio to ElevenLabs for the rest of the call (bounded by `limits.max_call_s`) and sends the text of each spoken reply: by default (`speech.realtime: "off"`), at most 1,200 characters and 12 seconds per reply (longer or slower replies are spoken locally); with `speech.realtime: "on"`, up to 4,000 characters per reply, sent sentence by sentence with per-segment timeouts of 3 seconds to first audio and 2 seconds between chunks (capped at 120 seconds of audio per reply).
 - **Tested version & scope**: Tested only on Hermes v0.23.0 (stock Matrix adapter), Synapse 1.165, and LiveKit as pinned in `infra/compose.yaml`. Requires a self-hosted Synapse homeserver running `broker/` and supports 1:1 owner-only opted-in rooms.
 
 ## Licensing (MIT + AGPL-3.0 for `broker/`)

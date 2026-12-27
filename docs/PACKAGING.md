@@ -10,6 +10,8 @@ One MIT-licensed Python distribution containing two import packages, plus a root
 ## Import graph
 
 - Module import time: `matrix_caller` core imports only the Python standard library and its own modules.
+- `matrix_caller/realtime/` (opt-in `speech.realtime: "on"`): standard library plus `audio`, `policy` and `speech.base`
+  only; no extra and no vendor import. `service.py` imports it only when the option is on.
 - Function-local optional imports, by extra:
   - `rtc` (`httpx`, `livekit`): `transport/rtc_signaling.py`, `transport/matrixrtc.py`.
   - `native` (`aiohttp`, `aiosqlite`, `mautrix[encryption]`): `transport/rtc_native.py`, `transport/rtc_native_crypto.py`, `transport/rtc_ring.py`.
@@ -46,7 +48,7 @@ The mautrix extra is `encryption` (python-olm, pycryptodome, unpaddedbase64, bas
 Profile layout (all paths relative to the Hermes profile home):
 
 - `plugin-data/matrix-caller/calls.db`: durable call store written by the plugin and served by the controller.
-- `rtc.assignment_file` (e.g. `rtc-native/room.json`): room assignment (`version: 1`, `2`, or `3` for multiple opted-in rooms).
+- `rtc.assignment_file` (e.g. `rtc-native/room.json`): room assignment (`version: 1`, `2`, `3` for multiple opted-in rooms, or `4` for v3 plus `"auto_rooms": true`).
 - `bot.json` next to `room.json` (mode `0600`): the RTC bot's own Matrix device session (`mxid`, `device`, `token`); its Olm store sits at `crypto/bot-<device>/` beside it. The text gateway's device, token, and store are never reused.
 - No key file. The old `speech/elevenlabs-key` (and the `speech/elevenlabs.key` spelling in older docs) is no longer read; see below and README, "ElevenLabs key lookup", to migrate.
 

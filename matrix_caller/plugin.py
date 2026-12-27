@@ -25,7 +25,8 @@ logger = logging.getLogger(__name__)
 
 PLUGIN_NAME = "matrix-caller"
 SETTINGS_KEYS = ("recipients", "default_recipient", "allowed_origin_platforms", "auth", "voice_policy",
-                 "cron_routes", "limits", "transport", "speech", "owner_trial_id", "rtc", "eligible_rooms", "ring")
+                 "cron_routes", "limits", "transport", "speech", "owner_trial_id", "rtc", "eligible_rooms", "ring",
+                 "auto_rooms")
 VOICE_TURN_NOTE = (
     "[matrix-caller] A live, authenticated voice call is attached to this thread. Replies are spoken "
     "aloud: keep them short and plain. Voice policy (enforced in code): destructive actions, spending, "

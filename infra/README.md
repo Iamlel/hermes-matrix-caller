@@ -30,7 +30,7 @@ Create private directories (`chmod 700`) and secret files (`chmod 600`):
 3. **Internal TLS cert** for `rtc-api`: generate a local CA + server cert for `${MATRIX_SERVER_NAME}` under `runtime/rtc/tls/{ca.crt,server.crt,server.key}`.
 4. **Native broker files** under `runtime/rtc-native/`:
    - `synapse.json`: enables `native_broker.NativeBroker` pointing to `/run/rtc-native/room.json`, `/run/rtc-native/sessions.json`, `/run/rtc-native-signing/keys.yaml`.
-   - `room.json` (version 3 multi-room opt-in, or version 2 single-room):
+   - `room.json` (version 3 multi-room opt-in, version 2 single-room, or version 4 = version 3 plus `"auto_rooms": true`):
      ```json
      {
        "version": 3,

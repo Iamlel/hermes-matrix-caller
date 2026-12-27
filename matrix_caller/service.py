@@ -48,7 +48,7 @@ from typing import Any
 
 from .config import ConfigError, EligibleRoom, Recipient, Settings, load_settings
 from .controller import CallController
-from .eligible import enabled_room_ids, find_room, policy_fingerprint
+from .eligible import auto_eligible_room, enabled_room_ids, find_room, policy_fingerprint
 from .native_rtc import NativeRoom
 from .origin import DM_PREFIX, OriginError, origin_room
 from .owner_trust import RoomAssignmentV2, load_assignment
@@ -57,6 +57,7 @@ from .speech.fallback import (
     ELEVENLABS_KEY_ENV,
     SecretGetter,
     SpeechKeyError,
+    build_cloud_synthesizer,
     build_stt_factory,
     build_synthesizer,
     hermes_secret_getter,
@@ -69,7 +70,7 @@ from .verifier import CallerVerifier, load_verifier
 logger = logging.getLogger(__name__)
 
 __all__ = ["InboundWatcher", "ProfileBinding", "ProfileCallController", "ServicePlan", "call_ring_gate",
-           "read_session_id", "bind_profile", "build_parser", "build_service_stt_factory",
+           "read_session_id", "bind_profile", "build_parser", "build_service_realtime", "build_service_stt_factory",
            "build_service_synthesizer",
            "auth_rule_lookup", "build_transport", "check_text_separation", "elevenlabs_key_loader", "exclusive_lock",
            "load_profile_settings", "main",
@@ -320,6 +321,8 @@ def speech_paths(home: Path, settings: Settings) -> Mapping[str, Path]:
         raise ConfigError("speech.stt_provider must be 'local' or 'elevenlabs'")
     if provider == "elevenlabs" and not valid_voice_id(settings.speech.get("voice_id", "")):
         raise ConfigError("speech.voice_id must be a plain ElevenLabs voice id")
+    if settings.speech.get("realtime", "off") not in ("off", "on"):
+        raise ConfigError("speech.realtime must be 'off' or 'on'")
     paths: dict[str, Path] = {}
     for key in SPEECH_DIRS:
         value = settings.speech.get(key, "")
@@ -356,6 +359,8 @@ class ServicePlan:
     speech_key_source: str = ""
     #: Resolves the key again when a cloud adapter is built (``None`` for local speech). Never in ``repr``.
     speech_key_loader: Callable[[], str] | None = field(default=None, repr=False, compare=False)
+    #: Opt-in streaming post-auth speech (``speech.realtime: "on"``); default off keeps the legacy path.
+    speech_realtime: bool = False
 
     @property
     def durable_ring(self) -> bool:
@@ -438,9 +443,13 @@ def plan_service(binding: ProfileBinding, settings: Settings, environ: Mapping[s
         eligible_rooms = tuple(enabled)
     elif settings.ring.enabled or settings.ring.inbound:
         raise ConfigError("ring settings need an enabled eligible room")
+    if settings.auto_rooms and not eligible_rooms:
+        raise ConfigError("auto_rooms needs at least one enabled eligible room")
     check_text_separation(peer, text_env, exact_owner=ring_first or settings.owner_trial_id is not None,
                           same_dm=eligible is not None, eligible_rooms=enabled_ids)
     assignment, record, crypto_dir = native_bot(binding.home, settings, peer, text_env, eligible_rooms=enabled_ids)
+    if settings.auto_rooms and not (isinstance(assignment, RoomAssignmentV2) and assignment.auto_rooms):
+        raise ConfigError("auto_rooms needs a version 4 room assignment with auto_rooms: true")
     speech = speech_paths(binding.home, settings)
     speech_provider = settings.speech.get("provider", "local")
     speech_stt_provider = settings.speech.get("stt_provider", "local")
@@ -471,7 +480,9 @@ def plan_service(binding: ProfileBinding, settings: Settings, environ: Mapping[s
                        ring_first, eligible, eligible_rooms=eligible_rooms, speech_provider=speech_provider,
                        speech_stt_provider=speech_stt_provider, speech_voice_id=speech_voice_id,
                        speech_language_code=speech_language_code, speech_key_status=speech_key_status,
-                       speech_key_source=speech_key_source, speech_key_loader=key_loader)
+                       speech_key_source=speech_key_source, speech_key_loader=key_loader,
+                       speech_realtime=settings.speech.get("realtime", "off") == "on")
+
 
 
 # ── one-shot ring approval and the origin-bound controller ────────────────────────────────────────
@@ -499,13 +510,14 @@ def call_ring_gate(store: CallStore, call_id: str, *, clock: Callable[[], float]
 
 
 def origin_refusal(rec: CallRecord, settings: Settings,
-                   assignment_room: str | Collection[str] | None = None) -> str | None:
+                   assignment_room: str | Collection[str] | None = None, *,
+                   assignment_auto_rooms: bool | None = None) -> str | None:
     """Why a claimed call may not be dialed from its recorded origin, or ``None``."""
     origin = rec.origin
     if not origin.session_id:
         return "origin_missing"
     if settings.eligible_rooms:
-        return _eligible_refusal(rec, settings, assignment_room)
+        return _eligible_refusal(rec, settings, assignment_room, assignment_auto_rooms=assignment_auto_rooms)
     if rec.cron_execution_id is not None or rec.cron_job_id is not None:
         if origin.platform != CRON_PLATFORM or not rec.cron_job_id or not rec.cron_execution_id:
             return "origin_mismatch"
@@ -518,9 +530,14 @@ def origin_refusal(rec: CallRecord, settings: Settings,
 
 
 def _eligible_refusal(rec: CallRecord, settings: Settings,
-                      assignment_room: str | Collection[str] | None) -> str | None:
+                      assignment_room: str | Collection[str] | None, *,
+                      assignment_auto_rooms: bool | None = None) -> str | None:
     """Same-DM mode: the stored binding must still match an enabled room, an assigned room, and the
-    current room policy. A row written before the binding existed (null columns) is never dialed."""
+    current room policy. A row written before the binding existed (null columns) is never dialed.
+
+    When ``settings.auto_rooms`` is true, owner-initiated ``inbound`` calls may also attach to an unlisted
+    Matrix DM room (context scope stays ``origin_room``). Scheduled calls, bot-first ``ring`` calls, and
+    ``rendezvous`` calls remain strictly limited to ``eligible_rooms``."""
     origin = rec.origin
     scheduled = rec.cron_execution_id is not None or rec.cron_job_id is not None
     if scheduled:
@@ -539,17 +556,35 @@ def _eligible_refusal(rec: CallRecord, settings: Settings,
     if not rec.target_room_id or not rec.origin_room_id or not rec.room_policy_fingerprint:
         return "room_binding_missing"
     enabled = enabled_room_ids(settings)
-    try:
-        # The route key is re-parsed, never trusted from a stored room column alone.
-        parsed = origin_room(origin.route_key, "matrix", enabled)
-    except OriginError:
-        return "origin_room_invalid"
+    configured = {room.room_id for room in settings.eligible_rooms}
     if isinstance(assignment_room, str):
         allowed_assigned = {assignment_room} if assignment_room else set()
     elif assignment_room is not None:
         allowed_assigned = {room_id for room_id in assignment_room if isinstance(room_id, str) and room_id}
     else:
         allowed_assigned = set()
+    if (settings.auto_rooms and rec.direction == "inbound" and not scheduled
+            and rec.target_room_id not in configured
+            and rec.target_room_id not in allowed_assigned):
+        try:
+            room = auto_eligible_room(rec.target_room_id)
+            parsed = origin_room(origin.route_key, "matrix", [rec.target_room_id])
+        except OriginError:
+            return "origin_room_invalid"
+        if (not allowed_assigned or assignment_auto_rooms is False
+                or not (parsed == rec.origin_room_id == rec.target_room_id)):
+            return "origin_room_mismatch"
+        recipient = settings.recipients.get(rec.recipient)
+        if recipient is None or recipient.room_id not in enabled:
+            return "origin_room_disabled"
+        if rec.room_policy_fingerprint != policy_fingerprint(settings, room, recipient):
+            return "room_policy_drift"
+        return None
+    try:
+        # The route key is re-parsed, never trusted from a stored room column alone.
+        parsed = origin_room(origin.route_key, "matrix", enabled)
+    except OriginError:
+        return "origin_room_invalid"
     if not allowed_assigned or not (parsed == rec.origin_room_id == rec.target_room_id) or parsed not in allowed_assigned:
         return "origin_room_mismatch"
     room, recipient = find_room(settings, parsed), settings.recipients.get(rec.recipient)
@@ -594,6 +629,43 @@ def read_session_id(home: Path, route_key: str) -> str | None:
     return session_id if isinstance(session_id, str) and 0 < len(session_id) <= 256 else None
 
 
+_AUTO_SKIP_SIGNALS = {
+    "call room must contain exactly the two approved accounts": "room_members",
+    "pending_invite_or_extra_member": "room_pending_invite",
+    "RTC requires a non-federating invite-only room with the mode's room encryption": "room_policy",
+    "no_verified_owner_device": "device_untrusted",
+    "native recipient does not match the broker assignment": "recipient_mismatch",
+    "native focus is not the single configured classic focus": "focus_mismatch",
+    "native member replaced or an unexpected membership exists": "membership_invalid",
+    "native room state unavailable": "room_state_unavailable",
+    "Matrix request failed": "matrix_request_failed",
+    "invalid Matrix response": "matrix_request_failed",
+    "wrong native room": "room_invalid",
+}
+_AUTO_SKIP_TRIAL = frozenset({
+    "inbound_session_unavailable",
+    "inbound_session_revoked",
+    "inbound_not_bound",
+    "ring_live_call",
+})
+
+
+_MAX_AUTO_CANDIDATES_PER_POLL = 8
+_AUTO_CANDIDATE_TIMEOUT_S = 6.0
+
+
+def _auto_skip_reason(exc: Exception) -> str:
+    """Map an auto-room candidate refusal to a fixed, metadata-only reason code (no room names, IDs, or users)."""
+    if isinstance(exc, TrialApprovalError):
+        code = str(exc)
+        return code if code in _AUTO_SKIP_TRIAL else "inbound_refused"
+    if isinstance(exc, OriginError):
+        return "room_invalid"
+    if isinstance(exc, TimeoutError):
+        return "room_state_timeout"
+    return _AUTO_SKIP_SIGNALS.get(str(exc), "room_not_qualified")
+
+
 class InboundWatcher:
     """The owner starts the room call in an opted-in DM: watch enabled room(s) for a fresh, cross-signed owner join
     while the bot is idle (no live bot membership), then record an ``inbound`` call.
@@ -623,10 +695,119 @@ class InboundWatcher:
     def _peer_for(self, room: EligibleRoom) -> Recipient:
         return self.peer if room.room_id == self.peer.room_id else replace(self.peer, room_id=room.room_id)
 
+    async def _poll_auto(self) -> tuple[CallRecord, Any] | None:
+        from .transport.rtc_signaling import SignalingError, now_ms, room_changed
+
+        room_ids = [r.room_id for r in self.rooms]
+        listed_ids = set(room_ids)
+        excluded_auto_ids = {r.room_id for r in self.settings.eligible_rooms if not r.enabled}
+        assignment = getattr(self.signaling, "assignment", None)
+        if assignment is not None and hasattr(assignment, "room_ids"):
+            excluded_auto_ids |= set(assignment.room_ids) - listed_ids
+        if self.since is None:
+            for watched_room in self.rooms:
+                await self.signaling.verify_room(self._peer_for(watched_room))
+            self.since, _ = await self.signaling.sync_all_rooms(room_ids)
+            self.armed_ms = now_ms()
+            return None
+        self.since, by_room = await self.signaling.sync_all_rooms(room_ids, self.since)
+        users = {self.signaling.bot_id, self.peer.matrix_user_id}
+        member_types = self._member_types()
+
+        # Listed rooms keep the exact strict behavior: any bad listed room refuses and re-arms.
+        matched_listed: list[tuple[EligibleRoom, Any]] = []
+        for watched_room in self.rooms:
+            events = by_room.get(watched_room.room_id, [])
+            if any(room_changed(event, users) for event in events):
+                raise SignalingError("room changed")
+            if any(event.get("type") in member_types and event.get("sender") == self.signaling.bot_id
+                   and event.get("content") for event in events):
+                raise SignalingError("bot membership is live")
+            room_peer = self._peer_for(watched_room)
+            room_joins = {}
+            for event in events:
+                member = self.signaling.parse_join(event, room_peer, self.signaling.sfu, armed_ms=self.armed_ms,
+                                                   now_ms=now_ms())
+                if member is not None:
+                    room_joins[member.event_id] = member
+            for member in room_joins.values():
+                matched_listed.append((watched_room, member))
+
+        # Unlisted candidate rooms are checked independently: a non-qualifying room is skipped without
+        # blocking other rooms or resetting the sync cursor. Disabled eligible rooms and non-enabled
+        # room.json entries are never admitted as auto rooms.
+        qualified_auto: list[tuple[EligibleRoom, Any]] = []
+        checked_auto = 0
+        for cand_id, events in by_room.items():
+            if cand_id in listed_ids or not events:
+                continue
+            if (cand_id in excluded_auto_ids
+                    or (hasattr(self.signaling, "is_listed_room") and self.signaling.is_listed_room(cand_id))):
+                if any(event.get("type") in member_types and event.get("sender") == self.peer.matrix_user_id
+                       and event.get("content") for event in events):
+                    logger.info("matrix-caller: auto room candidate skipped (reason=room_disabled)")
+                continue
+            if not any(event.get("type") in member_types and event.get("sender") == self.peer.matrix_user_id
+                       and event.get("content") for event in events):
+                continue
+            if checked_auto >= _MAX_AUTO_CANDIDATES_PER_POLL:
+                logger.info("matrix-caller: auto room candidate skipped (reason=candidate_limit)")
+                break
+            checked_auto += 1
+            try:
+                if any(room_changed(event, users, reject_invites=True) for event in events):
+                    logger.info("matrix-caller: auto room candidate skipped (reason=room_changed)")
+                    continue
+                if any(event.get("type") in member_types and event.get("sender") == self.signaling.bot_id
+                       and event.get("content") for event in events):
+                    logger.info("matrix-caller: auto room candidate skipped (reason=bot_membership_live)")
+                    continue
+                cand_room = auto_eligible_room(cand_id)
+                cand_peer = self._peer_for(cand_room)
+                room_joins = {}
+                for event in events:
+                    member = self.signaling.parse_join(event, cand_peer, self.signaling.sfu, armed_ms=self.armed_ms,
+                                                       now_ms=now_ms())
+                    if member is not None:
+                        room_joins[member.event_id] = member
+                if not room_joins:
+                    logger.debug("matrix-caller: auto room candidate skipped (reason=join_not_valid)")
+                    continue
+                if len(room_joins) != 1:
+                    logger.info("matrix-caller: auto room candidate skipped (reason=ambiguous_owner_join)")
+                    continue
+                (member,) = room_joins.values()
+                async with asyncio.timeout(_AUTO_CANDIDATE_TIMEOUT_S):
+                    await self.signaling.verify_room(cand_peer)
+                    await self.signaling.verify_membership(cand_id, member)
+                qualified_auto.append((cand_room, member))
+            except Exception as exc:
+                logger.info("matrix-caller: auto room candidate skipped (reason=%s)", _auto_skip_reason(exc))
+
+        total = len(matched_listed) + len(qualified_auto)
+        if total == 0:
+            return None
+        if total != 1:
+            raise SignalingError("ambiguous owner join")
+        if matched_listed:
+            (target_room, member), = matched_listed
+            target_peer = self._peer_for(target_room)
+            await self.signaling.verify_room(target_peer)
+            await self.signaling.verify_membership(target_room.room_id, member)
+            return self._record(member, target_room)
+        (target_room, member), = qualified_auto
+        try:
+            return self._record(member, target_room)
+        except TrialApprovalError as exc:
+            logger.info("matrix-caller: auto room candidate skipped (reason=%s)", _auto_skip_reason(exc))
+            return None
+
     async def poll(self) -> tuple[CallRecord, Any] | None:
         from .transport.rtc_signaling import SignalingError, now_ms, room_changed
 
         try:
+            if self.settings.auto_rooms:
+                return await self._poll_auto()
             if len(self.rooms) == 1:
                 only = self.rooms[0]
                 peer = self._peer_for(only)
@@ -728,17 +909,21 @@ class ProfileCallController(CallController):
     ``inbound``) and serves the inbound watcher whenever it is idle."""
 
     assignment_room: str | Collection[str] | None = None
+    assignment_auto_rooms: bool | None = None
     inbound: InboundWatcher | None = None
 
     def __init__(self, *args: Any, assignment_room: str | Collection[str] | None = None,
+                 assignment_auto_rooms: bool | None = None,
                  inbound: InboundWatcher | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.assignment_room = assignment_room
+        self.assignment_auto_rooms = assignment_auto_rooms
         self.inbound = inbound
         self._inbound_members: dict[str, Any] = {}
 
     async def _run_call(self, rec: CallRecord) -> None:
-        refusal = origin_refusal(rec, self.settings, self.assignment_room)
+        refusal = origin_refusal(rec, self.settings, self.assignment_room,
+                                 assignment_auto_rooms=self.assignment_auto_rooms)
         if refusal is not None:
             logger.warning("matrix-caller: call %s not dialed (%s)", rec.call_id, refusal)
             self._finish(rec.call_id, "failed", detail=f"origin refused: {refusal}")
@@ -797,15 +982,17 @@ async def build_transport(plan: ServicePlan, store: CallStore) -> tuple[Any, Any
     profile = plan.settings.rtc
     assert profile is not None  # plan_service refused this
     crypto = NativeCryptoDevice(dict(plan.record), plan.crypto_dir, profile=profile, cross_signed_self=True)
+    allowed = tuple(room.room_id for room in plan.eligible_rooms) if plan.eligible_rooms else None
+    disabled = tuple(room.room_id for room in plan.settings.eligible_rooms if not room.enabled)
     signaling = RingSignaling if plan.ring_first or plan.eligible is not None else NativeSignaling
     matrix = signaling(profile.origin, plan.record["token"], profile.sfu_url, plan.record["mxid"], plan.assignment,
-                       crypto=crypto)
+                       crypto=crypto, auto_rooms=plan.settings.auto_rooms, enabled_rooms=allowed)
     try:
         gate = ring_gate(store, plan.settings.owner_trial_id) if plan.ring_first else None
         factory = (lambda call_id: call_ring_gate(store, call_id)) if plan.eligible is not None else None
-        allowed = tuple(room.room_id for room in plan.eligible_rooms) if plan.eligible_rooms else None
         transport = MatrixRTCTransport(matrix, [plan.peer], ring_gate=gate, ring_gate_factory=factory,
-                                       allowed_rooms=allowed)
+                                       allowed_rooms=allowed, disabled_rooms=disabled,
+                                       auto_rooms=plan.settings.auto_rooms)
     except BaseException:
         await matrix.close()
         raise
@@ -836,6 +1023,30 @@ def build_service_stt_factory(plan: ServicePlan, local_factory: Callable[[], Any
     )
 
 
+def build_service_realtime(plan: ServicePlan, local_synth: Any, local_stt_factory: Callable[[], Any],
+                           info: Any) -> tuple[Any, Any, Callable[[], Any]] | None:
+    """Opt-in streaming speech for ``plan``: ``(scope, synthesizer, stt_factory)``, or ``None`` when
+    ``speech.realtime`` is off (then nothing from ``realtime`` is imported). Contacts nothing.
+
+    Same providers and keys as the legacy path, no new vendor: ElevenLabs stream-input (when configured, with
+    local eSpeak as the before-first-audio fallback) or local eSpeak alone, both sentence-pipelined; a cloud
+    recognizer gets the non-blocking bounded feed inside the existing local-fallback wrapper."""
+    if not plan.speech_realtime:
+        return None
+    from .realtime import DecoupledRecognizer, RealtimeScope, StreamingSynthesizer
+
+    scope = RealtimeScope()
+    cloud = (build_cloud_synthesizer(voice_id=plan.speech_voice_id, key_loader=plan.speech_key_loader or _no_key)
+             if plan.speech_provider == "elevenlabs" else None)
+    synth = (StreamingSynthesizer(cloud, scope=scope, fallback=local_synth, info=info) if cloud is not None
+             else StreamingSynthesizer(local_synth, scope=scope, info=info))
+    stt_factory = build_stt_factory(
+        local_stt_factory, stt_provider=plan.speech_stt_provider, key_loader=plan.speech_key_loader or _no_key,
+        language_code=plan.speech_language_code or None,
+        wrap_primary=lambda primary: DecoupledRecognizer(primary, scope=scope))
+    return scope, synth, stt_factory
+
+
 async def run_service(plan: ServicePlan, store: CallStore) -> None:
     from .bridge import HermesGatewayBridge
     from .policy import InfoPolicy, default_redactor
@@ -848,11 +1059,16 @@ async def run_service(plan: ServicePlan, store: CallStore) -> None:
         raise ConfigError("Hermes host redaction is unavailable; refusing unscrubbed speech")
 
     settings = plan.settings
+    info = InfoPolicy(redactor=redactor, blocked_terms=settings.blocked_terms)
     local_synth = EspeakLocal(plan.speech["espeak_root"])
     synth = build_service_synthesizer(plan, local_synth)
     prompts = PromptPack.load(plan.speech["prompt_pack_dir"])
     model = load_model(plan.speech["vosk_model_dir"])
     stt_factory = build_service_stt_factory(plan, lambda: VoskConversation(model))
+    realtime = build_service_realtime(plan, local_synth, lambda: VoskConversation(model), info)
+    scope = None
+    if realtime is not None:
+        scope, synth, stt_factory = realtime
     allow_oh = getattr(plan.verifier, "allow_oh", False) is True
     matrix, transport = await build_transport(plan, store)
     try:
@@ -863,20 +1079,21 @@ async def run_service(plan: ServicePlan, store: CallStore) -> None:
                    if plan.eligible is not None and settings.ring.inbound else None)
         assigned_rooms = ((plan.assignment.room_ids if isinstance(plan.assignment, RoomAssignmentV2)
                            else plan.assignment.room_id) if plan.eligible is not None else None)
+        assigned_auto = bool(isinstance(plan.assignment, RoomAssignmentV2) and plan.assignment.auto_rooms)
         controller = ProfileCallController(
-            assignment_room=assigned_rooms, inbound=watcher,
+            assignment_room=assigned_rooms, assignment_auto_rooms=assigned_auto, inbound=watcher,
             store=store, settings=settings, verifier=plan.verifier, transport=transport, prompts=prompts,
             digit_recognizer_factory=lambda: VoskDigitRecognizer(model, allow_oh=allow_oh),
-            stt_factory=stt_factory, synth=synth,
-            info=InfoPolicy(redactor=redactor, blocked_terms=settings.blocked_terms),
-            bridge=HermesGatewayBridge(home=plan.binding.home))
+            stt_factory=stt_factory, synth=synth, info=info,
+            bridge=HermesGatewayBridge(home=plan.binding.home), realtime=scope)
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for signum in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(signum, stop.set)
         await controller.start()  # restart recovery first: no live state or claimed ring survives a restart
-        logger.info("matrix-caller: controller ready (bot_first=%s, same_dm=%s, ring=%s, inbound=%s)", plan.ring_first,
-                    plan.eligible is not None, settings.ring.enabled, watcher is not None)
+        logger.info("matrix-caller: controller ready (bot_first=%s, same_dm=%s, ring=%s, inbound=%s, auto_rooms=%s, "
+                    "realtime=%s)", plan.ring_first, plan.eligible is not None, settings.ring.enabled,
+                    watcher is not None, settings.auto_rooms, scope is not None)
         await controller.serve_forever(stop)
     finally:
         await transport.close()

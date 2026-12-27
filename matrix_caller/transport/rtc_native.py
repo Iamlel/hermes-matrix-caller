@@ -3,6 +3,7 @@
 import base64
 import json
 import logging
+import re
 import time
 from urllib.parse import quote
 
@@ -14,14 +15,17 @@ from .rtc_native_crypto import NativeCallKeys
 from .rtc_signaling import STATE_TYPES, MatrixSignaling, Membership, SignalingError, now_ms, object_or_empty
 
 logger = logging.getLogger(__name__)
+_ROOM_ID = re.compile(r"![!-~]{1,254}", re.ASCII)
+MAX_UNLISTED_ROOMS_PER_SYNC = 256
+MAX_AUTO_ROOMS_PER_SYNC = 16
 
 class NativeSignaling(MatrixSignaling):
     state_types = (*STATE_TYPES, *MEMBER_EVENTS)
     room_encryption = ROOM_ENCRYPTION
     timeline_types = (*state_types, "m.room.redaction")
 
-    def __init__(self, base, token, sfu, bot_id, assignment, *, crypto=None):
-        # ``NativeRoom`` is the legacy pinned-device assignment; ``RoomAssignmentV2`` (version 2) trusts the
+    def __init__(self, base, token, sfu, bot_id, assignment, *, crypto=None, auto_rooms=False, enabled_rooms=None):
+        # ``NativeRoom`` is the legacy pinned-device assignment; ``RoomAssignmentV2`` (version 2/3/4) trusts the
         # owner's cross-signed devices under one pinned master key.
         self.cross_signed_owner = isinstance(assignment, RoomAssignmentV2) and assignment.owner_master_key is not None
         if (not isinstance(assignment, (NativeRoom, RoomAssignmentV2)) or base.rstrip("/") != assignment.profile.origin
@@ -29,9 +33,15 @@ class NativeSignaling(MatrixSignaling):
                 or (self.cross_signed_owner and bot_id != assignment.bot_user_id)
                 or (not self.cross_signed_owner and bot_id not in assignment.devices)):
             raise SignalingError("native calling is only available for the configured assignment")
+        if type(auto_rooms) is not bool:
+            raise SignalingError("auto_rooms must be a boolean")
+        if auto_rooms and not (self.cross_signed_owner and getattr(assignment, "auto_rooms", False) is True):
+            raise SignalingError("auto_rooms requires a v4 cross-signed assignment")
         self.origin = assignment.profile.origin
         super().__init__(base, token, sfu, bot_id)
         self.assignment = assignment
+        self.auto_rooms = auto_rooms
+        self._enabled_rooms = frozenset(enabled_rooms) if enabled_rooms is not None else None
         self.device = assignment.bot_device_id if self.cross_signed_owner else assignment.devices[bot_id]
         self.crypto = crypto
         self.owner_devices = {}  # device id -> verified identity, from the latest fresh query
@@ -135,9 +145,41 @@ class NativeSignaling(MatrixSignaling):
     def _room_ids(self):
         return self.assignment.room_ids if isinstance(self.assignment, RoomAssignmentV2) else (self.assignment.room_id,)
 
+    def is_listed_room(self, room):
+        return room in self._room_ids()
+
+    def is_enabled_listed_room(self, room):
+        if self._enabled_rooms is not None:
+            return room in self._enabled_rooms and room in self._room_ids()
+        return room in self._room_ids()
+
     def check_room(self, room):
-        if room not in self._room_ids():
-            raise SignalingError("wrong native room")
+        if room in self._room_ids():
+            return
+        if self.auto_rooms and isinstance(room, str) and _ROOM_ID.fullmatch(room) is not None:
+            return
+        raise SignalingError("wrong native room")
+
+    @staticmethod
+    def _check_snapshot_members(snapshot, allowed_users):
+        for event in snapshot:
+            if event.get("type") != "m.room.member":
+                continue
+            key = event.get("state_key")
+            membership = object_or_empty(event.get("content")).get("membership")
+            if key not in allowed_users and membership in ("join", "invite", "knock"):
+                raise SignalingError("pending_invite_or_extra_member")
+
+    async def _verify_no_pending_invites(self, peer):
+        try:
+            result = await self.client.get(f"{self.room_path(peer.room_id)}/state")
+            result.raise_for_status()
+            snapshot = result.json()
+        except (httpx.HTTPError, ValueError):
+            raise SignalingError("native room state unavailable") from None
+        if not isinstance(snapshot, list) or not all(isinstance(event, dict) for event in snapshot):
+            raise SignalingError("native room state unavailable")
+        self._check_snapshot_members(snapshot, {self.bot_id, peer.matrix_user_id})
 
     async def verify_room(self, peer):
         self.check_room(peer.room_id)
@@ -147,6 +189,8 @@ class NativeSignaling(MatrixSignaling):
                 or self.assignment.devices[peer.matrix_user_id] != peer.device_id):
             raise SignalingError("native recipient does not match the broker assignment")
         await super().verify_room(peer)
+        if self.auto_rooms and not self.is_enabled_listed_room(peer.room_id):
+            await self._verify_no_pending_invites(peer)
 
     async def verify_slot(self, room, member_type):
         self.check_room(room)
@@ -163,6 +207,8 @@ class NativeSignaling(MatrixSignaling):
         snapshot = result.json()
         if not isinstance(snapshot, list) or not all(isinstance(event, dict) for event in snapshot):
             raise SignalingError("native room state unavailable")
+        if self.auto_rooms and not self.is_enabled_listed_room(room):
+            self._check_snapshot_members(snapshot, {self.bot_id, self.assignment.owner_user_id})
         present = [event for event in snapshot if event.get("type") in MEMBER_EVENTS and event.get("content") != {}]
         own = [event for event in present if own_event_id and event.get("event_id") == own_event_id]
         present = [event for event in present if event not in own]
@@ -271,6 +317,86 @@ class NativeSignaling(MatrixSignaling):
                     or not all(isinstance(event, dict) for event in (*state, *events))):
                 raise SignalingError("Matrix timeline is incomplete")
             out[room] = [*state, *events]
+        return next_batch, out
+
+    async def sync_all_rooms(self, listed_rooms, since=None):
+        """Watch listed rooms plus all other rooms the bot is joined to (``auto_rooms`` mode).
+
+        Listed rooms keep the exact strict sync checks of ``sync_rooms`` (leave, missing on initial sync,
+        or limited timeline raises). Unlisted candidate rooms with incomplete/malformed timelines are
+        skipped independently so one bad room never forces a refusal or re-arm across other rooms.
+        """
+        if not self.auto_rooms:
+            raise SignalingError("auto_rooms is not enabled")
+        listed = list(listed_rooms)
+        if not listed:
+            raise SignalingError("wrong native room")
+        for room in listed:
+            if not self.is_listed_room(room):
+                raise SignalingError("wrong native room")
+        listed_set = set(listed)
+        excluded = {"types": []}
+        room_filter = {
+            "timeline": {"types": self.timeline_types, "limit": 64},
+            "state": {"types": self.state_types}, "ephemeral": excluded, "account_data": excluded,
+        }
+        if since is None:
+            # Initial arming sync only needs listed rooms; the next_batch token covers the full account,
+            # so later incremental syncs still deliver events from unlisted rooms without downloading them here.
+            room_filter["rooms"] = listed
+        filt = json.dumps({"presence": excluded, "account_data": excluded, "room": room_filter},
+                          separators=(",", ":"))
+        query = {"filter": filt, "timeout": 0 if since is None else 1500, "set_presence": "offline"}
+        if since is not None:
+            query["since"] = since
+        result = await self.request("GET", "/_matrix/client/v3/sync", query=query)
+        rooms_obj = object_or_empty(result.get("rooms"))
+        next_batch = result.get("next_batch")
+        joined = object_or_empty(rooms_obj.get("join"))
+        left = object_or_empty(rooms_obj.get("leave"))
+        if (not isinstance(next_batch, str) or not next_batch
+                or any(room in left for room in listed)
+                or (since is None and any(room not in joined for room in listed))):
+            raise SignalingError("Matrix room sync lost")
+        await self.sync_auxiliary(result)
+        if since is None:
+            return next_batch, {room: [] for room in listed}
+        out = {}
+        for room in listed:
+            if room not in joined:
+                out[room] = []
+                continue
+            update = object_or_empty(joined.get(room))
+            timeline = object_or_empty(update.get("timeline"))
+            events = timeline.get("events", [])
+            state = object_or_empty(update.get("state")).get("events", [])
+            if (not isinstance(events, list) or not isinstance(state, list) or timeline.get("limited") is True
+                    or not all(isinstance(event, dict) for event in (*state, *events))):
+                raise SignalingError("Matrix timeline is incomplete")
+            out[room] = [*state, *events]
+        unlisted_seen = 0
+        unlisted_emitted = 0
+        for room_id, raw_update in joined.items():
+            if room_id in listed_set:
+                continue
+            if unlisted_seen >= MAX_UNLISTED_ROOMS_PER_SYNC or unlisted_emitted >= MAX_AUTO_ROOMS_PER_SYNC:
+                logger.info("matrix-caller: auto room sync candidates capped (reason=candidate_limit)")
+                break
+            unlisted_seen += 1
+            if not isinstance(room_id, str) or _ROOM_ID.fullmatch(room_id) is None:
+                continue
+            update = object_or_empty(raw_update)
+            timeline = object_or_empty(update.get("timeline"))
+            events = timeline.get("events", [])
+            state = object_or_empty(update.get("state")).get("events", [])
+            if (not isinstance(events, list) or not isinstance(state, list) or timeline.get("limited") is True
+                    or not all(isinstance(event, dict) for event in (*state, *events))):
+                logger.info("matrix-caller: auto room candidate skipped (reason=candidate_timeline_incomplete)")
+                continue
+            combined = [*state, *events]
+            if any(event.get("type") in MEMBER_EVENTS and event.get("content") for event in combined):
+                out[room_id] = combined
+                unlisted_emitted += 1
         return next_batch, out
 
     async def token(self, room, member_id):

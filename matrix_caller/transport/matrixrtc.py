@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from livekit import rtc
 
-from ..config import Recipient
+from ..config import _ROOM, Recipient
 from .base import TRANSPORT_RATE, CallHandle
 from .rtc_signaling import MatrixSignaling, Membership, SignalingError, now_ms, room_changed
 
@@ -121,6 +121,12 @@ class MatrixCall(CallHandle):
         self._peer = replace(self._peer, device_id=device)
 
     async def _watch_matrix(self, member: Membership, since: str) -> None:
+        is_enabled = getattr(self._matrix, "is_enabled_listed_room", None)
+        if is_enabled is None:
+            is_enabled = getattr(self._matrix, "is_listed_room", None)
+        reject_invites = bool(getattr(self._matrix, "auto_rooms", False)
+                              and is_enabled is not None
+                              and not is_enabled(self._peer.room_id))
         try:
             while not self.ended:
                 remaining = member.valid_until - time.time()
@@ -128,8 +134,9 @@ class MatrixCall(CallHandle):
                     break
                 async with asyncio.timeout(remaining):
                     since, events = await self._matrix.sync(self._peer.room_id, since)
-                if any(room_changed(event, self._users) or self._matrix.membership_changed(
-                    event, member, self._matrix.bot_id, self._own_member_id, self._own_event_id)
+                if any(room_changed(event, self._users, reject_invites=reject_invites)
+                       or self._matrix.membership_changed(
+                           event, member, self._matrix.bot_id, self._own_member_id, self._own_event_id)
                        for event in events):
                     break
             self._end("ended", "MatrixRTC membership ended")
@@ -562,13 +569,17 @@ class MatrixRTCTransport:
     def __init__(self, matrix: MatrixSignaling, recipients: Iterable[Recipient], *,
                  ring_gate: RingGate | None = None,
                  ring_gate_factory: Callable[[str], RingGate] | None = None,
-                 allowed_rooms: Iterable[str] | None = None) -> None:
+                 allowed_rooms: Iterable[str] | None = None,
+                 disabled_rooms: Iterable[str] | None = None,
+                 auto_rooms: bool = False) -> None:
         self._matrix = matrix
         self._peers: dict[str, Recipient] = {}
         self._call: MatrixCall | None = None
         self._ring_gate = ring_gate
         self._ring_gate_factory = ring_gate_factory
         self._allowed_rooms: frozenset[str] | None = frozenset(allowed_rooms) if allowed_rooms is not None else None
+        self._disabled_rooms: frozenset[str] = frozenset(disabled_rooms) if disabled_rooms is not None else frozenset()
+        self._auto_rooms = bool(auto_rooms)
         self._context: CallContext | None = None
         if ring_gate is not None and ring_gate_factory is not None:
             raise SignalingError("a transport has one kind of ring gate")
@@ -602,7 +613,14 @@ class MatrixRTCTransport:
         if context.target_room_id is not None:
             if self._allowed_rooms is not None:
                 if context.target_room_id not in self._allowed_rooms:
-                    raise SignalingError("the call's room is not an allowed room")
+                    is_assigned = (hasattr(self._matrix, "is_listed_room")
+                                   and self._matrix.is_listed_room(context.target_room_id))
+                    if not (self._auto_rooms and context.direction == "inbound"
+                            and context.target_room_id not in self._disabled_rooms
+                            and not is_assigned
+                            and isinstance(context.target_room_id, str)
+                            and _ROOM.fullmatch(context.target_room_id) is not None):
+                        raise SignalingError("the call's room is not an allowed room")
             elif context.target_room_id != peer.room_id:
                 raise SignalingError("the call's room is not the recipient's room")
             peer = replace(peer, room_id=context.target_room_id)

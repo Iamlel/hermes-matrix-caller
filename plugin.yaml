@@ -37,6 +37,13 @@ config_schema:
       require_invite_only and require_non_federating flags can only be their fixed values. A call
       attaches only to the enabled DM it was requested from; one or more rooms may be enabled.
       Absent: the legacy dedicated-media-room behavior is unchanged.
+  auto_rooms:
+    type: bool
+    default: false
+    description: >-
+      Optional automatic call rooms (default false). When true (with room.json v4), owner-initiated
+      inbound calls are also allowed in any unlisted room that passes the full 1:1 private Megolm
+      checks live at call time. Cron routes and bot-first rings stay limited to eligible_rooms.
   ring:
     type: dict
     description: >-

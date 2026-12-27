@@ -40,7 +40,8 @@ VERIFIER_AUTH_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
 })
 _AUTH_KEYS = frozenset({"verifier"}).union(*VERIFIER_AUTH_KEYS.values())
 _TOP_KEYS = {"recipients", "default_recipient", "allowed_origin_platforms", "auth", "voice_policy",
-             "cron_routes", "limits", "transport", "speech", "owner_trial_id", "rtc", "eligible_rooms", "ring"}
+             "cron_routes", "limits", "transport", "speech", "owner_trial_id", "rtc", "eligible_rooms", "ring",
+             "auto_rooms"}
 _MXID = re.compile(r"@[a-z0-9._=/+-]+:[a-z0-9.-]+(?::[0-9]{1,5})?", re.ASCII)
 _ROOM = re.compile(r"![!-~]{1,254}", re.ASCII)
 _DEVICE = re.compile(r"[A-Za-z0-9._-]{1,128}", re.ASCII)
@@ -144,6 +145,9 @@ class Settings:
     #: Same-DM calling: the DM rooms calls may attach to. Empty keeps the legacy dedicated-media-room behavior.
     eligible_rooms: tuple[EligibleRoom, ...] = ()
     ring: RingSettings = field(default_factory=RingSettings)
+    #: Optional automatic call rooms: allow owner-initiated inbound calls in any unlisted room that passes the full
+    #: 1:1 private Megolm checks live at call time. Cron routes and bot-first rings stay limited to ``eligible_rooms``.
+    auto_rooms: bool = False
 
 
 def _mapping(raw: Any, path: str) -> Mapping[str, Any]:
@@ -294,7 +298,7 @@ def _ring_settings(raw: Any) -> RingSettings:
 
 
 _SPEECH_KEYS = {"provider", "stt_provider", "voice_id", "language_code", "prompt_pack_dir", "vosk_model_dir",
-                "espeak_root"}
+                "espeak_root", "realtime"}
 
 
 def load_settings(raw: Mapping[str, Any]) -> Settings:
@@ -409,12 +413,16 @@ def load_settings(raw: Mapping[str, Any]) -> Settings:
             raise ConfigError(f"rtc: {exc}") from None
     eligible = _eligible_rooms(raw.get("eligible_rooms"))
     ring = _ring_settings(raw.get("ring"))
+    auto_rooms = _bool(raw, "auto_rooms", "settings", False)
     if (ring.enabled or ring.inbound) and not any(room.enabled for room in eligible):
         raise ConfigError("ring needs at least one enabled eligible room")
+    if auto_rooms and not ring.inbound:
+        raise ConfigError("auto_rooms requires ring.inbound: true")
     if any(route.ring for route in routes.values()) and not (ring.enabled and eligible):
         raise ConfigError("a cron route with ring: true needs ring.enabled and eligible_rooms")
     return Settings(
         recipients=recipients, default_recipient=str(default), allowed_origin_platforms=tuple(platforms),
         voice_policy=voice_policy, blocked_terms=tuple(blocked), cron_routes=routes, limits=limits,
         transport=transport, speech=speech, owner_trial_id=owner_trial_id,
-        auth_config=MappingProxyType(copy.deepcopy(dict(auth))), rtc=rtc, eligible_rooms=eligible, ring=ring)
+        auth_config=MappingProxyType(copy.deepcopy(dict(auth))), rtc=rtc, eligible_rooms=eligible, ring=ring,
+        auto_rooms=auto_rooms)

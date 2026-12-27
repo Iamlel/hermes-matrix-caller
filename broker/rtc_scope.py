@@ -97,9 +97,10 @@ class ScopeHandler(BaseHTTPRequestHandler):
 
 def read_assignment(path):
     """``room.json`` version 1 (two pinned devices), version 2 (bot device, owner master key, one room),
-    or version 3 (bot device, owner master key, list of opted-in rooms). Returns ``(room_id_or_tuple, revision)``;
-    the revision is the SHA-256 of the file's canonical JSON, exactly what the broker module computes, so both
-    sides name one assignment. Anything else raises."""
+    version 3 (bot device, owner master key, list of opted-in rooms), or version 4 (version 3 plus
+    ``"auto_rooms": true``). Returns ``(room_id_or_tuple, revision)``; the revision is the SHA-256 of the
+    file's canonical JSON, exactly what the broker module computes, so both sides name one assignment.
+    Anything else raises."""
     assignment = json.loads(Path(path).read_bytes(), object_pairs_hook=unique_object)
     if not isinstance(assignment, dict) or type(assignment.get("version")) is not int:
         raise ValueError("invalid native room assignment")
@@ -111,8 +112,11 @@ def read_assignment(path):
         if set(assignment) != shape or not isinstance(room, str) or not room.startswith("!"):
             raise ValueError("invalid native room assignment")
         return room, revision
-    if version == 3:
-        if set(assignment) != {"version", "rooms", "bot", "owner"}:
+    if version in (3, 4):
+        shape = {"version", "rooms", "bot", "owner"} if version == 3 else {"version", "rooms", "bot", "owner", "auto_rooms"}
+        if set(assignment) != shape:
+            raise ValueError("invalid native room assignment")
+        if version == 4 and assignment["auto_rooms"] is not True:
             raise ValueError("invalid native room assignment")
         rooms = assignment["rooms"]
         if (not isinstance(rooms, list) or not 1 <= len(rooms) <= 32
