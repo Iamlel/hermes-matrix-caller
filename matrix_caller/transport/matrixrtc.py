@@ -537,7 +537,9 @@ class RingingMatrixCall(MatrixCall):
 class AnsweringMatrixCall(MatrixCall):
     """An owner-started (inbound) call: the owner's call membership is already live and was verified by the
     inbound watcher, so there is nothing to wait for. The call goes straight to room and membership verification,
-    media setup and the caller check; no private context is opened before that check."""
+    media setup and controller authorization (the caller check by default, or a direct core grant when
+    ``auth.skip_for_owner_calls`` is enabled and no prior ring, rendezvous, or ``auth_failed`` call is awaiting
+    a verified pass); no private context is opened before the grant."""
 
     SUBSCRIBE_WAIT_S = 0.0
 

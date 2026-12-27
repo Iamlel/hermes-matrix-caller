@@ -49,6 +49,11 @@ plugins:
           inputs: {a: 2, b: 2}
           answer_digits: [2, 3]
           max_attempts: 3
+          # Optional (default false): skip the spoken caller check only on owner-started (inbound) calls.
+          # Requires a configured verifier (not 'none'). Bot-first rings and rendezvous calls always run
+          # the verifier, and after any claimed ring, rendezvous, or auth_failed call the verifier stays
+          # on for owner-started calls until a call passes it.
+          skip_for_owner_calls: false
         speech:
           # provider: local (default, eSpeak NG) or elevenlabs (post-auth TTS only; fails open to local)
           provider: local

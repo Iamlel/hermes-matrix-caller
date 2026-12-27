@@ -29,8 +29,8 @@ DEMO_RULE = "(a * 3 + 7) % 10000"
 #: Resolves one secret by name: the rule text, or ``None`` when it is not set. May raise to refuse.
 RuleLookup = Callable[[str], "str | None"]
 
-_AUTH_KEYS = {"verifier", "mode", "rule_env", "inputs", "answer_digits", "max_attempts", "max_unparsed",
-              "challenge_ttl_s", "auth_deadline_s", "allow_oh"}
+_AUTH_KEYS = {"verifier", "skip_for_owner_calls", "mode", "rule_env", "inputs", "answer_digits", "max_attempts",
+              "max_unparsed", "challenge_ttl_s", "auth_deadline_s", "allow_oh"}
 
 
 @dataclass(frozen=True)
@@ -88,6 +88,7 @@ def parse_auth_settings(raw_auth: Any, *, transport: str) -> AuthSettings:
         raise ConfigError("auth.rule is not allowed in config.yaml; put the rule in the env var named by "
                           "auth.rule_env (default MATRIX_CALLER_AUTH_RULE)")
     _only(auth, _AUTH_KEYS, "auth")
+    _bool(auth, "skip_for_owner_calls", "auth", False)
     rule_env = auth.get("rule_env", "MATRIX_CALLER_AUTH_RULE")
     if not isinstance(rule_env, str) or not rule_env.isidentifier():
         raise ConfigError("auth.rule_env must be an environment variable name")

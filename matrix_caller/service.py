@@ -670,9 +670,11 @@ class InboundWatcher:
     """The owner starts the room call in an opted-in DM: watch enabled room(s) for a fresh, cross-signed owner join
     while the bot is idle (no live bot membership), then record an ``inbound`` call.
 
-    Nothing is opened before the caller check: the DM's current session id is only read (never written) from
-    ``sessions.json`` and goes into the call record; the call then runs the same mental-math verifier as any
-    other call before any context is attached. Every failure here is closed and silent toward the owner."""
+    Nothing is opened before the call is granted: the DM's current session id is only read (never written) from
+    ``sessions.json`` and goes into the call record; by default the call then runs the configured verifier before
+    any context is attached (when ``auth.skip_for_owner_calls`` is enabled and no prior ring, rendezvous, or
+    ``auth_failed`` call is awaiting a verified pass, the controller skips the spoken verifier and mints the
+    grant directly). Every failure here is closed and silent toward the owner."""
 
     def __init__(self, *, signaling: Any, store: CallStore, settings: Settings, peer: Recipient,
                  room: EligibleRoom | None = None, rooms: Collection[EligibleRoom] = (),
@@ -1092,8 +1094,9 @@ async def run_service(plan: ServicePlan, store: CallStore) -> None:
             loop.add_signal_handler(signum, stop.set)
         await controller.start()  # restart recovery first: no live state or claimed ring survives a restart
         logger.info("matrix-caller: controller ready (bot_first=%s, same_dm=%s, ring=%s, inbound=%s, auto_rooms=%s, "
-                    "realtime=%s)", plan.ring_first, plan.eligible is not None, settings.ring.enabled,
-                    watcher is not None, settings.auto_rooms, scope is not None)
+                    "skip_for_owner_calls=%s, realtime=%s)", plan.ring_first, plan.eligible is not None,
+                    settings.ring.enabled, watcher is not None, settings.auto_rooms,
+                    settings.skip_for_owner_calls, scope is not None)
         await controller.serve_forever(stop)
     finally:
         await transport.close()

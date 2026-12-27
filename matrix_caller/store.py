@@ -100,13 +100,17 @@ CREATE TABLE IF NOT EXISTS cron_route_approvals (
   job_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT NOT NULL, approved_at REAL NOT NULL,
   revoked_at REAL, revoked_reason TEXT);
 CREATE TABLE IF NOT EXISTS revoked_sessions (session_id TEXT PRIMARY KEY, revoked_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS owner_skip_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1), require_verify INTEGER NOT NULL DEFAULT 0,
+  reason TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0);
 """
 #: ``PRAGMA user_version`` after ``CallStore._upgrade``. 0: any older file; 2: notice_at + one-time backfill done;
 #: 3: additive same-DM binding columns on ``calls`` and the durable ``call_rings`` table.
 SCHEMA_VERSION = 3
-#: New call columns (all nullable except ``direction``): added in place by ``_upgrade`` on an older file.
+#: New call columns (all nullable except ``direction`` and ``auth_skipped``): added in place by ``_upgrade`` on an older file.
 _CALL_COLUMNS_V3 = (("target_room_id", "TEXT"), ("origin_room_id", "TEXT"), ("room_policy_fingerprint", "TEXT"),
-                    ("direction", "TEXT NOT NULL DEFAULT 'rendezvous'"))
+                    ("direction", "TEXT NOT NULL DEFAULT 'rendezvous'"),
+                    ("auth_skipped", "INTEGER NOT NULL DEFAULT 0"))
 DIRECTIONS = ("rendezvous", "ring", "inbound")
 #: Bound on lineage walks (hops); a longer or looping chain is treated as ambiguous.
 LINEAGE_MAX_HOPS = 64
@@ -312,6 +316,7 @@ class CallStore:
                                  " AND approved_at <= ? AND expires_at > ?", (now, trial_id, now, now))
             if claimed.rowcount != 1:
                 raise TrialApprovalError("No unused ring approval is active for this owner bundle; nothing was sent.")
+            self._require_owner_verify(db, "recent_ring", now)
 
     def finish_ring(self, trial_id: str, outcome: str, *, now: float) -> None:
         if outcome not in RING_OUTCOMES:
@@ -422,6 +427,8 @@ class CallStore:
                 assert ring_settings is not None
                 db.execute("INSERT INTO call_rings (call_id, approved_at, expires_at) VALUES (?,?,?)",
                            (call_id, stamp, stamp + ring_settings.request_ttl_s))
+            if direction == "rendezvous":
+                self._require_owner_verify(db, "recent_ring", stamp)
             if owner_trial_id is not None:
                 db.execute("UPDATE owner_trial_approvals SET call_id = ? WHERE trial_id = ?", (call_id, owner_trial_id))
             created = db.execute("SELECT * FROM calls WHERE call_id = ?", (call_id,)).fetchone()
@@ -459,6 +466,7 @@ class CallStore:
                                  " AND approved_at <= ? AND expires_at > ?", (now, call_id, now, now))
             if claimed.rowcount != 1:
                 raise TrialApprovalError("ring_expired")
+            self._require_owner_verify(db, "recent_ring", now)
 
     def finish_call_ring(self, call_id: str, outcome: str, *, now: float) -> None:
         if outcome not in RING_OUTCOMES:
@@ -472,6 +480,64 @@ class CallStore:
         with self._tx() as db:
             row = db.execute("SELECT * FROM call_rings WHERE call_id = ?", (call_id,)).fetchone()
         return None if row is None else dict(row)
+
+    @staticmethod
+    def _require_owner_verify(db: sqlite3.Connection, reason: str, now: float) -> None:
+        """Persistently keep the verifier on for owner-started calls until a later call passes it."""
+        db.execute(
+            "INSERT INTO owner_skip_state (id, require_verify, reason, updated_at) VALUES (1, 1, ?, ?)"
+            " ON CONFLICT(id) DO UPDATE SET require_verify = 1, reason = excluded.reason,"
+            " updated_at = excluded.updated_at",
+            (reason, now))
+
+    def owner_skip_block_reason(self) -> str | None:
+        """Read-only check of durable owner-skip state. Returns ``"recent_ring"`` or ``"recent_auth_failure"``
+        when a prior claimed bot ring, rendezvous call, or ``auth_failed`` call requires the verifier to stay
+        on until a call passes it, or ``None`` when clear. Raises on storage errors so the controller fails
+        closed."""
+        db = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=2)
+        db.row_factory = sqlite3.Row
+        try:
+            row = db.execute("SELECT require_verify, reason FROM owner_skip_state WHERE id = 1").fetchone()
+        finally:
+            db.close()
+        if row is None or row["require_verify"] == 0:
+            return None
+        reason = row["reason"]
+        return reason if reason in ("recent_ring", "recent_auth_failure") else "recent_ring"
+
+    def clear_owner_verify_requirement(self, *, now: float) -> None:
+        """Clear the durable verify requirement after a call genuinely passes the caller verifier."""
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO owner_skip_state (id, require_verify, reason, updated_at) VALUES (1, 0, '', ?)"
+                " ON CONFLICT(id) DO UPDATE SET require_verify = 0, reason = '', updated_at = excluded.updated_at",
+                (now,))
+
+    def mark_auth_skipped(self, call_id: str) -> None:
+        """Record metadata that this call skipped the spoken check (for honest gateway turn context only)."""
+        with self._tx() as db:
+            db.execute("UPDATE calls SET auth_skipped = 1 WHERE call_id = ?", (call_id,))
+
+    def is_fence_auth_skipped(self, fence: str) -> bool:
+        """Read-only check whether the call behind a ``voice_fence`` token skipped the spoken caller check."""
+        if not isinstance(fence, str):
+            return False
+        db = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=2)
+        try:
+            if fence.startswith("live_call:"):
+                row = db.execute("SELECT auth_skipped FROM calls WHERE call_id = ?",
+                                 (fence.removeprefix("live_call:"),)).fetchone()
+            elif fence.startswith("pending_admission:"):
+                row = db.execute(
+                    "SELECT c.auth_skipped FROM voice_admissions a JOIN calls c ON c.call_id = a.call_id"
+                    " WHERE a.submission_id = ?",
+                    (fence.removeprefix("pending_admission:"),)).fetchone()
+            else:
+                return False
+        finally:
+            db.close()
+        return bool(row and row[0])
 
     def get(self, call_id: str) -> CallRecord | None:
         with self._tx() as db:
@@ -515,7 +581,7 @@ class CallStore:
 
     def transition(self, call_id: str, new_status: str, *, now: float, detail: str | None = None) -> CallRecord:
         with self._tx() as db:
-            row = db.execute("SELECT status FROM calls WHERE call_id = ?", (call_id,)).fetchone()
+            row = db.execute("SELECT status, direction FROM calls WHERE call_id = ?", (call_id,)).fetchone()
             if row is None:
                 raise InvalidTransition("unknown call")
             if new_status not in _TRANSITIONS.get(row["status"], set()):
@@ -524,6 +590,11 @@ class CallStore:
             db.execute("UPDATE calls SET status = ?, updated_at = ?, ended_at = COALESCE(?, ended_at),"
                        " detail = COALESCE(?, detail) WHERE call_id = ?",
                        (new_status, now, ended, detail, call_id))
+            if new_status == "auth_failed":
+                self._require_owner_verify(db, "recent_auth_failure", now)
+            elif row["direction"] in ("ring", "rendezvous") and new_status in ("ringing", "missed", "declined",
+                                                                                "authenticating"):
+                self._require_owner_verify(db, "recent_ring", now)
             updated = db.execute("SELECT * FROM calls WHERE call_id = ?", (call_id,)).fetchone()
         return _row_to_call(updated)
 
@@ -566,8 +637,44 @@ class CallStore:
             db.execute("UPDATE call_rings SET outcome = 'failed', finished_at = ? WHERE claimed_at IS NOT NULL"
                        " AND outcome IS NULL", (now,))
             db.execute("UPDATE call_rings SET expires_at = MIN(expires_at, ?) WHERE claimed_at IS NULL", (now,))
+            self._sync_owner_skip_state(db, now)
             db.execute("DELETE FROM lease")
         return ids
+
+    def _sync_owner_skip_state(self, db: sqlite3.Connection, now: float) -> None:
+        """Reconcile ``owner_skip_state`` on controller start (covers upgrades from older DBs and rollbacks)."""
+        state = db.execute("SELECT require_verify, updated_at FROM owner_skip_state WHERE id = 1").fetchone()
+        if state is not None and state["require_verify"] != 0:
+            return
+        if state is None:
+            if db.execute("SELECT 1 FROM calls WHERE status = 'auth_failed' LIMIT 1").fetchone():
+                self._require_owner_verify(db, "recent_auth_failure", now)
+                return
+            if (db.execute("SELECT 1 FROM call_rings WHERE claimed_at IS NOT NULL LIMIT 1").fetchone()
+                    or db.execute("SELECT 1 FROM ring_approvals WHERE claimed_at IS NOT NULL LIMIT 1").fetchone()
+                    or db.execute("SELECT 1 FROM calls WHERE direction IN ('ring', 'rendezvous') LIMIT 1").fetchone()):
+                self._require_owner_verify(db, "recent_ring", now)
+            return
+        since = state["updated_at"]
+        if db.execute(
+                "SELECT 1 FROM calls WHERE status = 'auth_failed'"
+                " AND (created_at > ? OR updated_at > ? OR (ended_at IS NOT NULL AND ended_at > ?)) LIMIT 1",
+                (since, since, since)).fetchone():
+            self._require_owner_verify(db, "recent_auth_failure", now)
+            return
+        if (db.execute(
+                "SELECT 1 FROM call_rings WHERE (claimed_at IS NOT NULL AND claimed_at > ?)"
+                " OR (finished_at IS NOT NULL AND finished_at > ?) LIMIT 1",
+                (since, since)).fetchone()
+                or db.execute(
+                    "SELECT 1 FROM ring_approvals WHERE (claimed_at IS NOT NULL AND claimed_at > ?)"
+                    " OR (finished_at IS NOT NULL AND finished_at > ?) LIMIT 1",
+                    (since, since)).fetchone()
+                or db.execute(
+                    "SELECT 1 FROM calls WHERE direction IN ('ring', 'rendezvous')"
+                    " AND (created_at > ? OR updated_at > ? OR (ended_at IS NOT NULL AND ended_at > ?)) LIMIT 1",
+                    (since, since, since)).fetchone()):
+            self._require_owner_verify(db, "recent_ring", now)
 
     # ── policy lookups (gateway process) ──────────────────────────────────────────────────────────
 
@@ -879,6 +986,8 @@ class CallStore:
         """Atomically: return the existing decision, or refuse on bounds, or insert exactly one queued call.
 
         Precedence: execution_conflict, route_rate_limited, quiet_hours (``quiet``), queue_full."""
+        if direction not in ("rendezvous", "ring"):
+            raise ValueError("unknown call direction")
         reason_hash = hashlib.sha256(reason.strip().lower().encode()).hexdigest()
         with self._tx() as db:
             existing = self._execution(db, execution_id, True)
@@ -914,6 +1023,8 @@ class CallStore:
                 if direction == "ring" and ring_settings is not None:
                     db.execute("INSERT INTO call_rings (call_id, approved_at, expires_at) VALUES (?,?,?)",
                                (call_id, now, now + ring_settings.request_ttl_s))
+                elif direction == "rendezvous":
+                    self._require_owner_verify(db, "recent_ring", now)
             db.execute(
                 "INSERT INTO cron_executions (execution_id, job_id, outcome, reason_code, call_id, notice_state,"
                 " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",

@@ -21,7 +21,11 @@ config_schema:
     description: >-
       Caller verification. verifier: none (default; every call ends as auth_failed before private
       context) or mental_math (needs the optional matrix_caller_verifier package; startup fails closed
-      if it is missing or misconfigured). Holds the env variable name for the rule, never the rule.
+      if it is missing or misconfigured). Optional skip_for_owner_calls (bool, default false; requires
+      a configured verifier, not none): skip the spoken check only on owner-started inbound calls
+      after room and cross-signing checks pass; after any claimed bot ring, rendezvous call, or
+      auth_failed call, the verifier stays on until a call passes it. Bot rings and rendezvous calls
+      always run the verifier. Holds the env variable name for the rule, never the rule.
   rtc:
     type: dict
     description: >-

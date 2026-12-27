@@ -291,7 +291,8 @@ def test_core_auth_key_list_matches_the_verifier_package():
     from matrix_caller_verifier import config as verifier_config
 
     assert core_config.VERIFIER_AUTH_KEYS["none"] == frozenset()
-    assert core_config.VERIFIER_AUTH_KEYS["mental_math"] | {"verifier"} == verifier_config._AUTH_KEYS
+    assert core_config.CORE_AUTH_KEYS == frozenset({"verifier", "skip_for_owner_calls"})
+    assert core_config.VERIFIER_AUTH_KEYS["mental_math"] | core_config.CORE_AUTH_KEYS == verifier_config._AUTH_KEYS
     assert set(core_config.VERIFIER_AUTH_KEYS) == set(core_config.VERIFIERS)
 
 

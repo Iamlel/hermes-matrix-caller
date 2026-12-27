@@ -1,8 +1,8 @@
 """Strict validation of ``plugins.entries.matrix-caller.settings``.
 
 Only non-secret behavior lives in config.yaml. Core keeps the ``auth`` section as a raw mapping and reads only
-``auth.verifier``; the optional verifier package parses the rest when ``matrix_caller.verifier.load_verifier``
-selects it. A real challenge rule is the private secret named by ``auth.rule_env``, resolved by the controller
+``auth.verifier`` and ``auth.skip_for_owner_calls``; the optional verifier package parses the rest when
+``matrix_caller.verifier.load_verifier`` selects it. A real challenge rule is the private secret named by ``auth.rule_env``, resolved by the controller
 through Hermes's ``get_secret`` (its explicitly supplied environment only when Hermes is genuinely absent; see
 ``matrix_caller.service.auth_rule_lookup``); the gateway-side plugin never loads it. ``auth.rule`` is rejected outright so a rule cannot be
 pasted into config.yaml by mistake.
@@ -25,12 +25,14 @@ from .policy import PolicyConfigError, VoicePolicy
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["VERIFIERS", "VERIFIER_AUTH_KEYS", "ConfigError", "CronRoute", "EligibleRoom", "Limits", "QuietHours",
-           "Recipient", "RingSettings", "Settings", "load_settings"]
+__all__ = ["CORE_AUTH_KEYS", "VERIFIERS", "VERIFIER_AUTH_KEYS", "ConfigError", "CronRoute", "EligibleRoom", "Limits",
+           "QuietHours", "Recipient", "RingSettings", "Settings", "load_settings"]
 
 TRANSPORTS = ("matrixrtc", "loopback")
 #: ``auth.verifier`` values. "none" (the default) selects ``DenyVerifier``, which never grants.
 VERIFIERS = ("none", "mental_math")
+#: The ``auth`` keys read directly by core (valid with any verifier, including ``none``).
+CORE_AUTH_KEYS: frozenset[str] = frozenset({"verifier", "skip_for_owner_calls"})
 #: The ``auth`` keys each known verifier reads, kept here as plain data so core can reject typos (``verifer:``)
 #: without importing the optional package. The verifier still validates the values of its own keys.
 VERIFIER_AUTH_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
@@ -38,7 +40,7 @@ VERIFIER_AUTH_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
     "mental_math": frozenset({"mode", "rule_env", "inputs", "answer_digits", "max_attempts", "max_unparsed",
                               "challenge_ttl_s", "auth_deadline_s", "allow_oh"}),
 })
-_AUTH_KEYS = frozenset({"verifier"}).union(*VERIFIER_AUTH_KEYS.values())
+_AUTH_KEYS = CORE_AUTH_KEYS.union(*VERIFIER_AUTH_KEYS.values())
 _TOP_KEYS = {"recipients", "default_recipient", "allowed_origin_platforms", "auth", "voice_policy",
              "cron_routes", "limits", "transport", "speech", "owner_trial_id", "rtc", "eligible_rooms", "ring",
              "auto_rooms"}
@@ -138,7 +140,8 @@ class Settings:
     transport: str
     speech: Mapping[str, Any] = field(default_factory=dict)
     owner_trial_id: str | None = None
-    #: Raw ``auth`` section (a read-only copy). Core reads only ``verifier``; see ``matrix_caller.verifier``.
+    #: Raw ``auth`` section (a read-only copy). Core reads only ``verifier`` and ``skip_for_owner_calls``;
+    #: see ``matrix_caller.verifier``.
     auth_config: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     #: Native room-state deployment profile, when configured.
     rtc: RtcProfile | None = None
@@ -148,6 +151,11 @@ class Settings:
     #: Optional automatic call rooms: allow owner-initiated inbound calls in any unlisted room that passes the full
     #: 1:1 private Megolm checks live at call time. Cron routes and bot-first rings stay limited to ``eligible_rooms``.
     auto_rooms: bool = False
+
+    @property
+    def skip_for_owner_calls(self) -> bool:
+        """Whether owner-initiated ``inbound`` calls skip the spoken caller check (default ``False``)."""
+        return isinstance(self.auth_config, Mapping) and self.auth_config.get("skip_for_owner_calls") is True
 
 
 def _mapping(raw: Any, path: str) -> Mapping[str, Any]:
@@ -349,9 +357,13 @@ def load_settings(raw: Mapping[str, Any]) -> Settings:
     if "rule" in auth:
         raise ConfigError("auth.rule is not allowed in config.yaml; put the rule in the env var named by "
                           "auth.rule_env (default MATRIX_CALLER_AUTH_RULE)")
-    if auth.get("verifier", "none") not in VERIFIERS:
+    verifier_name = auth.get("verifier", "none")
+    if verifier_name not in VERIFIERS:
         raise ConfigError(f"auth.verifier must be one of {list(VERIFIERS)}")
     _only(auth, set(_AUTH_KEYS), "auth")
+    skip_for_owner_calls = _bool(auth, "skip_for_owner_calls", "auth", False)
+    if verifier_name == "none" and skip_for_owner_calls:
+        raise ConfigError("auth.skip_for_owner_calls requires a configured caller verifier (not 'none')")
     if "verifier" not in auth and set(auth) & VERIFIER_AUTH_KEYS["mental_math"]:
         logger.warning("matrix-caller: auth has mental_math settings but no auth.verifier; the default 'none' "
                        "applies and every call ends as auth_failed (set auth.verifier: mental_math to verify)")

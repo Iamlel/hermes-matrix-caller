@@ -13,7 +13,7 @@ Scope is intentionally **1:1 owner-only** in explicitly opted-in rooms (by exact
 ## Security Model
 
 - **Owner-only, opt-in per exact room ID (with optional `auto_rooms`)**: by default, every opted-in room must appear in `eligible_rooms` (enabled), `MATRIX_ALLOWED_ROOMS`, and `room.json` (`version: 2` for one room, `version: 3` for multiple rooms). Optional `auto_rooms: true` (with `room.json` `version: 4`) also admits owner-initiated inbound calls in any unlisted room that passes the exact same live checks at call time (exact joined members `{owner, bot}` with no pending-invited third user, `m.federate: false`, `join_rule: invite`, `m.megolm.v1.aes-sha2`, cross-signed owner device, and pinned bot device). Scheduled cron routes and bot-first rings stay strictly limited to `eligible_rooms`.
-- **Caller verification before any private context**: every call (outbound or inbound) must pass the mental-math challenge (`matrix_caller_verifier`; the rule is the private secret named by `auth.rule_env`, resolved through Hermes's `get_secret` as described under "Caller-check rule lookup", never written to config files). Without a configured non-demo verifier (`auth.verifier: none`), every call fails closed as `auth_failed`.
+- **Caller verification before any private context**: by default (`auth.skip_for_owner_calls: false`), every call (outbound or inbound) must pass the mental-math challenge (`matrix_caller_verifier`; the rule is the private secret named by `auth.rule_env`, resolved through Hermes's `get_secret` as described under "Caller-check rule lookup", never written to config files). Without a configured non-demo verifier (`auth.verifier: none`), every call fails closed as `auth_failed`. Setting `auth.skip_for_owner_calls: true` (requires a configured verifier, rejected with `auth.verifier: none`) skips the spoken check **only** on calls the owner starts (`inbound`), and after any claimed bot ring, rendezvous call, or `auth_failed` call keeps the verifier on until a call passes it (see "Skipping the check on calls you start" below). Trade-off: for calls the owner starts when skipping is active, holding his unlocked, cross-signed device is the only factor.
 - **Pre-auth audio stays 100% local (no cloud before auth)**: pre-auth prompts use local pre-generated PCM clips and pre-auth spoken answers always run through the local Vosk digit recognizer (`VoskDigitRecognizer`). No audio or transcript leaves the host before caller verification succeeds.
 - **Read-only voice policy**: while a call is live (or a voice admission is pending), `pre_tool_call` blocks destructive actions, shell/code/browser execution, sending/posting as the user, spending, account/security changes, and sensitive disclosures.
 - **Device trust (MSC4153)**: the bot device keeps a strict device + access-token hash pin (`sessions.json`). In `room.json` v2/v3, the owner's devices are verified fresh against the owner's pinned Ed25519 cross-signing master key (`master -> self_signing -> device`). **All owner devices you want the bot to ring or accept calls from must be cross-signed by the owner's master key**; unsigned or revoked devices are refused.
@@ -127,7 +127,7 @@ Auto rooms do **not** depend on Matrix Utils or `/newroom` (there is no shared r
 
 **What `auto_rooms` does NOT widen:**
 - **Who can call & which devices**: still only the pinned owner (cross-signed device) and pinned bot device.
-- **Ring budget & caller verification**: unchanged; every inbound call still runs the local caller-check verifier before any Hermes context is opened, and its context scope stays `origin_room` (the room the call happened in).
+- **Ring budget & caller verification**: unchanged; `auto_rooms` does not relax caller verification (whether `auth.skip_for_owner_calls` is off or on is configured separately under `auth`), and context scope stays `origin_room` (the room the call happened in).
 - **Scheduled cron routes and bot-first rings**: stay **strictly limited to `eligible_rooms`**. Cron routes and `call_me_matrix` bot-first rings always reject unlisted rooms even when `auto_rooms: true`.
 - **Where Hermes replies to text**: `MATRIX_ALLOWED_ROOMS` only affects where Hermes's text gateway replies to text. The controller's env copy of `MATRIX_ALLOWED_ROOMS` is checked only at startup against the explicit `eligible_rooms` list (proving text-gateway separation); it is **not** required to list auto rooms for calls to be admitted. (Note: an inbound call attaches to that room's `origin_room` conversation in Hermes's read-only `sessions/sessions.json` index, so the room still needs an existing Hermes session there.)
 - **Call power level still required**: every room where you start a call — listed or auto — must allow `org.matrix.msc3401.call.member` at power level `0` (`power_level_content_override: {"invite": 50, "events": {"org.matrix.msc3401.call.member": 0}}`), or Element X will hang on "Connecting...".
@@ -165,6 +165,34 @@ plugins:
 1. Set `auto_rooms: false` (or remove the key) in `~/.hermes/config.yaml` and restart `matrix-caller-controller`.
 2. Switch `room.json` back to `"version": 3` (removing `"auto_rooms": true`), recreate `synapse` and `rtc-scope`, and reload nginx (`docker compose -f infra/compose.yaml -f infra/compose.native.yaml --profile rtc exec proxy nginx -s reload`).
 
+## Skipping the check on calls you start
+
+`auth.skip_for_owner_calls` is **off by default** (`false`, strict boolean). When enabled, calls **you start yourself** (`direction == "inbound"`, created only by the inbound watcher after passing the exact `{owner, bot}` room, E2EE, invite-only, non-federating, and cross-signed owner device checks) skip the spoken mental-math challenge and announce/digit prompts, play the `verified` clip if present, and go straight to the conversation (logging `rtc_auth stage=verify outcome=skipped reason=owner_call`).
+
+**Exact `config.yaml` setting:**
+
+```yaml
+plugins:
+  entries:
+    matrix-caller:
+      settings:
+        ring:
+          inbound: true
+        auth:
+          verifier: mental_math
+          mode: env
+          rule_env: MATRIX_CALLER_AUTH_RULE
+          inputs: {a: 2, b: 2}
+          answer_digits: [2, 3]
+          max_attempts: 3
+          skip_for_owner_calls: true
+```
+
+- **Requires a configured verifier**: `auth.skip_for_owner_calls: true` is rejected at config load with `auth.verifier: none` (a verifier is needed to clear the verify-once state below).
+- **Bot rings and rendezvous calls still ask**: bot-first rings (`ring`), scheduled cron calls, and `call_me_matrix` rendezvous calls (`rendezvous`) always run the verifier and fail closed on a wrong answer.
+- **Verify once after any ring or failed check (and why)**: a locked phone (for example iOS CallKit) can answer a bot ring without being unlocked. If that phone joins late after the bot stops ringing, or stays in the call and later drops and re-joins, the inbound watcher could see the join as `inbound`. To prevent a locked phone from skipping the check, after **any** claimed bot ring, rendezvous call, or `auth_failed` call, the controller durably records in `calls.db` (surviving restarts and reconciled on startup against past rings, rendezvous calls, and failed checks on upgrade; an unreadable store fails closed to running the verifier) that the verifier stays **on** for owner-started calls until a later owner-started call genuinely **passes** the verifier (`rtc_auth stage=verify outcome=not_skipped reason=recent_ring` or `recent_auth_failure`). Neither a skipped call nor a ring/rendezvous call passing its own check clears this state. Hanging up during the `verified` clip on a skipped call ends as `cancelled` (not `auth_failed`), so an accidental hangup does not trigger a check on the next call.
+- **Trade-off**: for calls the owner starts when skipping is active, **holding his unlocked, cross-signed device is the only factor** — there is no spoken knowledge challenge before voice context opens (comparable to texting Hermes from the same unlocked device). Everything after the grant (`origin_room` context scope, read-only voice tool fence, speech guard, realtime voice, summary, and grant revocation/teardown) is unchanged, and the model is told honestly that the spoken check was skipped for a call from the owner's verified device.
+
 ## Configuration Reference
 
 See [plugin.yaml](plugin.yaml) for the full schema and [examples/config.example.yaml](examples/config.example.yaml) for a complete `example.org` template. Summary of `plugins.entries.matrix-caller.settings`:
@@ -174,7 +202,7 @@ See [plugin.yaml](plugin.yaml) for the full schema and [examples/config.example.
 - `auto_rooms`: boolean (default `false`). When `true` (requires `ring.inbound: true` and `room.json` v4 with `"auto_rooms": true`), also allows owner-initiated inbound calls in any unlisted room that passes the full live 1:1 private Megolm checks, including refusing pending third-party invites/knocks on unlisted rooms (up to 256 shared unlisted rooms scanned per broker OpenID request; see "Choosing call rooms" above). Cron routes and bot-first rings stay limited to `eligible_rooms`.
 - `ring`: durable bot-first ringing (`enabled`, `request_ttl_s`, `max_per_hour`, `max_per_day`, `decline_cooldown_s`) and owner-initiated calling (`inbound: true`).
 - `rtc`: `server_name`, `origin` (`https://...`), `sfu_url` (`wss://.../livekit/sfu`), `assignment_file` (relative to the Hermes profile home, e.g. `rtc-native/room.json`).
-- `auth`: `verifier: mental_math`, `mode: env`, `rule_env: MATRIX_CALLER_AUTH_RULE` (the secret's name; see "Caller-check rule lookup" above), `inputs`, `answer_digits`, `max_attempts`. Never put the rule itself in `config.yaml`.
+- `auth`: `verifier: mental_math` (or `none`), `mode: env`, `rule_env: MATRIX_CALLER_AUTH_RULE` (the secret's name; see "Caller-check rule lookup" above), `inputs`, `answer_digits`, `max_attempts`, and optional `skip_for_owner_calls` (strict boolean, default `false`; requires a configured verifier, not `none`). Never put the rule itself in `config.yaml`. See "Skipping the check on calls you start" above for exact scope, the durable verify-once-after-ring-or-failure rule, and the single-factor trade-off.
 - `speech`:
   - Local runtime directories (relative to profile home): `prompt_pack_dir`, `vosk_model_dir`, `espeak_root`.
   - **You supply the local speech runtime.** `espeak_root` must hold an eSpeak NG install tree with `usr/bin/espeak-ng` and `usr/lib/x86_64-linux-gnu/espeak-ng-data` (the controller runs that binary as a child process with a fixed argument list); `vosk_model_dir` must hold a Vosk model; `prompt_pack_dir` must hold the pre-rendered WAV clips listed in `matrix_caller/speech/base.py` (`PromptPack.REQUIRED`). The `vosk` Python package, including its native library, comes from PyPI through the `vosk` extra (`>=0.3.45,<0.4`). This repository ships no binaries or models, does not download, build or pin eSpeak NG, a Vosk model or the clips, and names no source or checksum for them: obtain them from sources you trust. No command here renders the clips (`speech/espeak_local.py` has an unwired `prepare_prompts` helper).

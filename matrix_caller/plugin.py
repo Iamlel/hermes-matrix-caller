@@ -34,6 +34,19 @@ VOICE_TURN_NOTE = (
     "disclosures are text-only. For those, say they must be continued in the typed thread "
     "after the call."
 )
+VOICE_TURN_NOTE_SKIPPED = (
+    "[matrix-caller] A live voice call started from the owner's verified device (spoken call check "
+    "skipped) is attached to this thread. Replies are spoken aloud: keep them short and plain. Voice "
+    "policy (enforced in code): destructive actions, spending, sending or posting as the user, account "
+    "or security changes, shell/code/browser use and sensitive disclosures are text-only. For those, "
+    "say they must be continued in the typed thread after the call."
+)
+VOICE_TURN_NOTE_NEUTRAL = (
+    "[matrix-caller] A live voice call is attached to this thread. Replies are spoken aloud: keep them "
+    "short and plain. Voice policy (enforced in code): destructive actions, spending, sending or posting "
+    "as the user, account or security changes, shell/code/browser use and sensitive disclosures are "
+    "text-only. For those, say they must be continued in the typed thread after the call."
+)
 
 CALL_ME_SCHEMA = {
     "name": "call_me_matrix",
@@ -216,7 +229,13 @@ class CallerPlugin:
                                            now=time.time())
         except Exception:
             return None
-        return {"context": VOICE_TURN_NOTE} if fence is not None else None
+        if fence is None:
+            return None
+        try:
+            skipped = self.store.is_fence_auth_skipped(fence)
+        except Exception:
+            return {"context": VOICE_TURN_NOTE_NEUTRAL}
+        return {"context": VOICE_TURN_NOTE_SKIPPED if skipped else VOICE_TURN_NOTE}
 
     def post_compaction(self, session_id: str = "", old_session_id: str = "", **kwargs: Any) -> None:
         try:
