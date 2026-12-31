@@ -192,6 +192,24 @@ class NativeSignaling(MatrixSignaling):
         if self.auto_rooms and not self.is_enabled_listed_room(peer.room_id):
             await self._verify_no_pending_invites(peer)
 
+    async def verify_room_for_handoff(self, peer):
+        """Pre-handoff room check: full ``verify_room`` plus refusing pending invites/knocks in every room."""
+        await self.verify_room(peer)
+        if not (self.auto_rooms and not self.is_enabled_listed_room(peer.room_id)):
+            await self._verify_no_pending_invites(peer)
+
+    def is_pinned_owner_leave(self, event, member, peer):
+        """True only when ``event`` is the pinned owner device clearing its own MSC3401 call membership."""
+        if event.get("type") != MEMBER_EVENT or event.get("sender") != peer.matrix_user_id:
+            return False
+        device = peer.device_id
+        if not device:
+            prefix = peer.matrix_user_id + ":"
+            if not member.identity.startswith(prefix):
+                return False
+            device = member.identity[len(prefix):]
+        return bool(device) and event.get("state_key") == state_key(peer.matrix_user_id, device) and event.get("content") == {}
+
     async def verify_slot(self, room, member_type):
         self.check_room(room)
         advertised = await self.request("GET", DISCOVERY)

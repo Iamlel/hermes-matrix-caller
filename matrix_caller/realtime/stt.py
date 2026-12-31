@@ -17,6 +17,7 @@ import asyncio
 import collections
 import contextlib
 import logging
+from collections.abc import Callable
 
 from ..speech.base import StreamingRecognizer
 from .scope import RealtimeScope
@@ -44,6 +45,18 @@ class DecoupledRecognizer:
         self._generation = -1
         self._closed = False
         self._error: str | None = None
+        self._on_partial: Callable[[str], None] | None = None
+
+    def set_partial_callback(self, callback: Callable[[str], None] | None) -> None:
+        self._on_partial = callback
+        inner_cb = getattr(self._inner, "set_partial_callback", None)
+        if callable(inner_cb):
+            inner_cb(self._emit_partial if callback is not None else None)
+
+    def _emit_partial(self, text: str) -> None:
+        if not self._closed and self._on_partial is not None and self._scope.authorized(self._generation):
+            with contextlib.suppress(Exception):
+                self._on_partial(text)
 
     def __repr__(self) -> str:
         return f"DecoupledRecognizer(error={self.error!r})"

@@ -74,6 +74,13 @@ def _deny_message(tool: str) -> str:
             "after the call; do not retry it by voice.")
 
 
+def _briefing_deny_message(tool: str) -> str:
+    return (f"Blocked by matrix-caller voice policy: '{tool}' cannot run while a voice call, or a voice turn "
+            "it started, is attached to this thread. "
+            "Note this request as a task to carry out after hangup, confirm it with the caller, "
+            "and do not retry it by voice.")
+
+
 class VoicePolicy:
     def __init__(self, allowed: Mapping[str, Mapping[str, Sequence[str]]] | None = None) -> None:
         table = DEFAULT_ALLOWED if allowed is None else allowed
@@ -95,14 +102,15 @@ class VoicePolicy:
     def allowed_tools(self) -> frozenset[str]:
         return frozenset(self._allowed)
 
-    def decide(self, tool_name: str, args: Mapping[str, object] | None) -> Decision:
+    def decide(self, tool_name: str, args: Mapping[str, object] | None, *, briefing: bool = False) -> Decision:
+        deny = _briefing_deny_message if briefing else _deny_message
         if not isinstance(tool_name, str) or _hard_denied(tool_name) or tool_name not in self._allowed:
-            return Decision(False, _deny_message(str(tool_name)))
+            return Decision(False, deny(str(tool_name)))
         args = args if isinstance(args, Mapping) else {}
         for arg, permitted in self._allowed[tool_name].items():
             value = args.get(arg)
             if not isinstance(value, str) or value not in permitted:
-                return Decision(False, _deny_message(tool_name))
+                return Decision(False, deny(tool_name))
         return Decision(True)
 
 
@@ -121,12 +129,89 @@ _AMOUNT = re.compile(r"(?:[$€£¥₽]\s?\d[\d,.]*|\b\d[\d,.]*\s?(?:dollars?|eu
                      r"rubles?|roubles?|rub)\b)", re.IGNORECASE)
 _FINANCIAL_CONTEXT = re.compile(r"\b(balance|account|salary|income|paycheck|pay ?slip|net worth|savings|debt|"
                                 r"loan|mortgage|credit score|portfolio|pension|checking)\b", re.IGNORECASE)
+_SPOKEN_CURRENCY_WORD = r"(?:(?:u\.?s\.?[\s-]+)?dollars?|euros?|pounds?|usd|eur|gbp|rubles?|roubles?|rub|bucks?)"
 _STREET = re.compile(r"\b\d{1,5}\s+(?:[a-z]+\s+){1,3}(?:street|st|avenue|ave|road|rd|lane|ln|drive|dr|"
                      r"boulevard|blvd|court|ct|way|place|pl|terrace|close|crescent|square|sq|highway|hwy)\b",
                      re.IGNORECASE)
-_SPOKEN_AMOUNT = re.compile(r"\b(?:\d+(?:[.,]\d+)?\s?k|(?:hundred|thousand|million|grand)(?:\s(?:dollars?|euros?|"
-                            r"pounds?|rubles?|roubles?))?)\b", re.IGNORECASE)
+_NUM_JOIN = (
+    r"(?:and|a|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|\d+(?:[.,]\d+)?)"
+)
+_GRAND_NUM = (
+    r"(?:\d+(?:[.,]\d+)?|a|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|"
+    r"half|couple(?:\s+of)?|few|several)"
+)
+_GRAND_EXEMPT_WORDS = r"(?:plan|plans|opening|finale|piano|tour|slam|jury|canyon|scheme)"
+_GRAND_EXEMPT_NEXT = re.compile(rf"^ {_GRAND_EXEMPT_WORDS}\b", re.IGNORECASE)
+_SPOKEN_AMOUNT = re.compile(
+    rf"(?:[$€£¥₽]\s?(?:\d+(?:[.,]\d+)?\s?)?(?:hundred|thousand|million|k)\b|"
+    rf"\b(?:hundred|thousand|million)(?:[\s-]+{_NUM_JOIN}){{0,4}}[\s-]+{_SPOKEN_CURRENCY_WORD}\b|"
+    rf"\b\d+(?:[.,]\d+)?\s?k[\s-]+{_SPOKEN_CURRENCY_WORD}\b|"
+    rf"\b{_GRAND_NUM}[\s-]+grand\b(?! {_GRAND_EXEMPT_WORDS}\b))",
+    re.IGNORECASE,
+)
+_BARE_AMOUNT_TOKEN = re.compile(r"\b(?:\d+(?:[.,]\d+)?\s?k|hundred|thousand|million)\b", re.IGNORECASE)
+_BARE_GRAND = re.compile(r"\bgrand\b", re.IGNORECASE)
+_MONEY_NOUN = re.compile(
+    rf"(?:[$€£¥₽]|\b(?:{_SPOKEN_CURRENCY_WORD}|"
+    r"banks?|accounts?|balances?|loans?|debts?|owe[ds]?|rents?|bills?|salar(?:y|ies)|incomes?|"
+    r"pay(?:check| ?slip|ments?|roll|outs?|s|ing|ed)?|paid|bonus(?:es)?|investments?|savings|credit|"
+    r"mortgages?|deposits?|transfers?|budgets?|prices?|costs?|worth|tuition|"
+    r"revenues?|profits?|commissions?|fees?|tax(?:es)?|wages?|invoices?|expenses?|"
+    r"cash|money|refunds?|funds?|bids?|offers?|quotes?|"
+    r"portfolio|pensions?|checking|spent|spend(?:ing)?|earn(?:ed|s|ing)?|borrow(?:ed)?)\b)",
+    re.IGNORECASE,
+)
+_COUNT_NOUNS = (
+    r"(?:sales calls|calls|callbacks|leads|emails|messages|people|users|customers|views|"
+    r"followers|steps|words|pages|miles|km|items|reps|times|tests|meetings|audits|rows)"
+)
+_COUNT_ONE_WORD_ALLOWLIST = (
+    r"(?:sales|cold|outbound|inbound|new|phone|qualified|unread|hundred|thousand|million)"
+)
+_COUNT_NOUN_DIRECT = re.compile(rf"^ {_COUNT_NOUNS}\b", re.IGNORECASE)
+_COUNT_NOUN_ONE_ADJ = re.compile(rf"^ {_COUNT_ONE_WORD_ALLOWLIST} {_COUNT_NOUNS}\b", re.IGNORECASE)
+_K_SPEC_DIRECT = re.compile(r"^ (?:monitors?\b|run\b(?!\W+(?:rates?|out|down|up)\b))", re.IGNORECASE)
+_GRAND_EXEMPT_PREV = re.compile(r"(?:^|\b(?:a|the|your|this|that|our|my) )$", re.IGNORECASE)
 _PERSONAL = re.compile(r"\b(?:your|you(?:'ve| have| owe| spent| earn))\b", re.IGNORECASE)
+
+
+def _is_exempt_grand_sentence(text: str) -> bool:
+    """True iff NO money noun/currency appears anywhere in ``text`` AND every ``grand`` token is
+    immediately followed by a single space and one of the explicit non-monetary ``grand`` nouns."""
+    if _MONEY_NOUN.search(text):
+        return False
+    matches = list(_BARE_GRAND.finditer(text))
+    if not matches:
+        return False
+    return all(_GRAND_EXEMPT_NEXT.match(text[m.end():]) is not None
+               and _GRAND_EXEMPT_PREV.search(text[:m.start()]) is not None for m in matches)
+
+
+def _is_exempt_count_sentence(text: str) -> bool:
+    """True iff NO currency word/symbol or money noun appears anywhere in ``text`` AND every bare
+    scale word or ``Nk`` token is followed by a literal single space and an explicit allowlisted
+    plural count noun (optionally preceded by one allowlisted modifier word), or ``monitor``/``run``
+    (not ``run rate/out/down/up``) for ``Nk``."""
+    if _MONEY_NOUN.search(text):
+        return False
+    matches = list(_BARE_AMOUNT_TOKEN.finditer(text))
+    if not matches:
+        return False
+    for match in matches:
+        tail = text[match.end():]
+        if _COUNT_NOUN_DIRECT.match(tail):
+            continue
+        is_k = match.group(0).lower().endswith("k")
+        if is_k and _K_SPEC_DIRECT.match(tail):
+            continue
+        if _COUNT_NOUN_ONE_ADJ.match(tail):
+            continue
+        return False
+    return True
 _DOSAGE = re.compile(r"\b\d+(?:\.\d+)?\s?(?:mg|mcg|ml|iu)\b", re.IGNORECASE)
 _LOCATION_PHRASE = re.compile(r"\b(home address|your address|you live (?:at|on|in)|lives (?:at|on)|post ?code|zip code|"
                               r"apartment \d+|flat \d+)\b", re.IGNORECASE)
@@ -222,9 +307,13 @@ class InfoPolicy:
             return self._withhold("email")
         if _OUTPUT_KEYWORDS.search(text):
             return self._withhold("credential_keyword")
-        if (_AMOUNT.search(text) or _SPOKEN_AMOUNT.search(text)) and (
-                _FINANCIAL_CONTEXT.search(text) or _PERSONAL.search(text)):
-            return self._withhold("financial")
+        if _FINANCIAL_CONTEXT.search(text) or _PERSONAL.search(text):
+            if _AMOUNT.search(text) or _SPOKEN_AMOUNT.search(text):
+                return self._withhold("financial")
+            if _BARE_GRAND.search(text) and not _is_exempt_grand_sentence(text):
+                return self._withhold("financial")
+            if _BARE_AMOUNT_TOKEN.search(text) and not _is_exempt_count_sentence(text):
+                return self._withhold("financial")
         if _STREET.search(text) or _LOCATION_PHRASE.search(text):
             return self._withhold("location")
         if _MEDICAL.search(text) or _DOSAGE.search(text):

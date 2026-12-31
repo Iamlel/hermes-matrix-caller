@@ -107,10 +107,11 @@ CREATE TABLE IF NOT EXISTS owner_skip_state (
 #: ``PRAGMA user_version`` after ``CallStore._upgrade``. 0: any older file; 2: notice_at + one-time backfill done;
 #: 3: additive same-DM binding columns on ``calls`` and the durable ``call_rings`` table.
 SCHEMA_VERSION = 3
-#: New call columns (all nullable except ``direction`` and ``auth_skipped``): added in place by ``_upgrade`` on an older file.
+#: New call columns (all nullable except ``direction``, ``auth_skipped``, ``greeting_played``): added in place by ``_upgrade``.
 _CALL_COLUMNS_V3 = (("target_room_id", "TEXT"), ("origin_room_id", "TEXT"), ("room_policy_fingerprint", "TEXT"),
                     ("direction", "TEXT NOT NULL DEFAULT 'rendezvous'"),
-                    ("auth_skipped", "INTEGER NOT NULL DEFAULT 0"))
+                    ("auth_skipped", "INTEGER NOT NULL DEFAULT 0"),
+                    ("greeting_played", "INTEGER NOT NULL DEFAULT 0"))
 DIRECTIONS = ("rendezvous", "ring", "inbound")
 #: Bound on lineage walks (hops); a longer or looping chain is treated as ambiguous.
 LINEAGE_MAX_HOPS = 64
@@ -539,6 +540,38 @@ class CallStore:
             db.close()
         return bool(row and row[0])
 
+    def mark_greeting_played(self, call_id: str) -> None:
+        """Record that a local instant greeting clip actually played on ``call_id``."""
+        with self._tx() as db:
+            db.execute("UPDATE calls SET greeting_played = 1 WHERE call_id = ?", (call_id,))
+
+    def is_fence_greeting_played(self, fence: str) -> bool:
+        """Read-only check whether a local instant greeting clip actually played on the live call behind
+        ``fence``. Returns ``False`` for post-call summary admissions and non-greeting / fallback calls."""
+        if not isinstance(fence, str):
+            return False
+        db = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=2)
+        try:
+            if fence.startswith("live_call:"):
+                row = db.execute(
+                    "SELECT greeting_played FROM calls WHERE call_id = ?",
+                    (fence.removeprefix("live_call:"),),
+                ).fetchone()
+            elif fence.startswith("pending_admission:"):
+                sub_id = fence.removeprefix("pending_admission:")
+                if not sub_id.startswith("utt_"):
+                    return False
+                row = db.execute(
+                    "SELECT c.greeting_played FROM voice_admissions a JOIN calls c ON c.call_id = a.call_id"
+                    " WHERE a.submission_id = ?",
+                    (sub_id,),
+                ).fetchone()
+            else:
+                return False
+        finally:
+            db.close()
+        return bool(row and row[0])
+
     def get(self, call_id: str) -> CallRecord | None:
         with self._tx() as db:
             row = db.execute("SELECT * FROM calls WHERE call_id = ?", (call_id,)).fetchone()
@@ -724,6 +757,73 @@ class CallStore:
         finally:
             db.close()
         return None if row is None else f"pending_admission:{row[0]}"
+
+    def call_handoff_fence(self, call_id: str, *, now: float) -> str | None:
+        """Why a post-call handoff for ``call_id`` is still fenced, or ``None`` when safe to lift.
+
+        Returns ``None`` only when ``call_id`` is terminal (and not ``thread_revoked``), no session in its
+        lineage closure is revoked, every voice admission for ``call_id`` is closed, and neither a live call
+        nor a pending voice admission exists on any of the call's origin session, resolved tip, owner session
+        or route key. Read-only; raises on storage errors so callers fail closed."""
+        del now  # parity with voice_fence: started calls and pending admissions have no wall-clock expiry
+        marks = ",".join("?" * len(LIVE_STATES))
+        db = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=2)
+        db.row_factory = sqlite3.Row
+        try:
+            row = db.execute(
+                "SELECT status, origin_session_id, owner_session_id, origin_route_key FROM calls WHERE call_id = ?",
+                (call_id,)).fetchone()
+            if row is None:
+                return "call_missing"
+            status = row["status"]
+            if status == "thread_revoked":
+                return "thread_revoked"
+            if status not in TERMINAL_STATES:
+                return f"live_call:{call_id}"
+            origin_sid = row["origin_session_id"] or ""
+            owner_sid = row["owner_session_id"] or ""
+            route_key = row["origin_route_key"] or ""
+            session_ids: set[str] = set()
+            for sid in (origin_sid, owner_sid):
+                if sid:
+                    session_ids.add(sid)
+                    chain, tip = self._walk(db, sid)
+                    session_ids.update(chain)
+                    if tip:
+                        session_ids.add(tip)
+                    if self._aliases_revoked(db, sid):
+                        return "thread_revoked"
+            pending_call = db.execute(
+                "SELECT submission_id FROM voice_admissions WHERE call_id = ? AND state = 'pending' LIMIT 1",
+                (call_id,)).fetchone()
+            if pending_call is not None:
+                return f"pending_admission:{pending_call[0]}"
+            for sid in sorted(session_ids):
+                live = db.execute(
+                    f"SELECT call_id FROM calls WHERE status IN ({marks})"  # noqa: S608
+                    " AND (origin_session_id = ? OR owner_session_id = ?) LIMIT 1",
+                    (*LIVE_STATES, sid, sid)).fetchone()
+                if live is not None:
+                    return f"live_call:{live[0]}"
+                pending = db.execute(
+                    "SELECT submission_id FROM voice_admissions WHERE state = 'pending' AND session_id = ? LIMIT 1",
+                    (sid,)).fetchone()
+                if pending is not None:
+                    return f"pending_admission:{pending[0]}"
+            if route_key:
+                live = db.execute(
+                    f"SELECT call_id FROM calls WHERE status IN ({marks}) AND origin_route_key = ? LIMIT 1",  # noqa: S608
+                    (*LIVE_STATES, route_key)).fetchone()
+                if live is not None:
+                    return f"live_call:{live[0]}"
+                pending = db.execute(
+                    "SELECT submission_id FROM voice_admissions WHERE state = 'pending' AND route_key = ? LIMIT 1",
+                    (route_key,)).fetchone()
+                if pending is not None:
+                    return f"pending_admission:{pending[0]}"
+        finally:
+            db.close()
+        return None
 
     def open_admission(self, call_id: str, submission_id: str, *, session_id: str, route_key: str,
                        now: float) -> bool:
@@ -1179,6 +1279,15 @@ class CallStore:
             db.execute("INSERT INTO replies (call_id, utterance_id, generated, heard, interrupted, withheld,"
                        " created_at) VALUES (?,?,?,?,?,?,?)",
                        (call_id, utterance_id, generated, heard, int(interrupted), int(withheld), now))
+
+    def mark_reply_completed(self, call_id: str, utterance_id: str) -> None:
+        """Mark a reply cut by an unconfirmed partial as completed once its resumed remainder finishes."""
+        with self._tx() as db:
+            db.execute(
+                "UPDATE replies SET heard = generated, interrupted = 0"
+                " WHERE id = (SELECT MAX(id) FROM replies WHERE call_id = ? AND utterance_id = ?)",
+                (call_id, utterance_id),
+            )
 
     def replies(self, call_id: str) -> list[dict[str, Any]]:
         with self._tx() as db:

@@ -14,7 +14,7 @@ import base64
 import contextlib
 import json
 import re
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Any
 from urllib.parse import urlencode
 
@@ -42,19 +42,26 @@ class ElevenLabsRealtimeSTT:
 
     def __init__(self, api_key: str, *, url: str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime",
                  model_id: str = "scribe_v2_realtime", language_code: str | None = None,
-                 vad_silence_threshold_secs: float = 0.8) -> None:
+                 vad_silence_threshold_secs: float = 0.8,
+                 on_partial: Callable[[str], None] | None = None) -> None:
         if not api_key:
             raise ElevenLabsError("ELEVENLABS_API_KEY is not set")
         self._key = api_key
+        self.vad_silence_threshold_secs = float(vad_silence_threshold_secs)
         query = {"model_id": model_id, "audio_format": "pcm_16000", "commit_strategy": "vad",
-                 "vad_silence_threshold_secs": str(vad_silence_threshold_secs), "enable_logging": "false"}
+                 "vad_silence_threshold_secs": str(self.vad_silence_threshold_secs), "enable_logging": "false"}
         if language_code:
             query["language_code"] = language_code
         self._url = f"{url}?{urlencode(query)}"
         self._ws: Any = None
         self._reader: asyncio.Task[None] | None = None
         self._finals: asyncio.Queue[str | None] = asyncio.Queue()
+        self._on_partial: Callable[[str], None] | None = on_partial
+        self.latest_partial: str = ""
         self.error: str | None = None
+
+    def set_partial_callback(self, callback: Callable[[str], None] | None) -> None:
+        self._on_partial = callback
 
     def __repr__(self) -> str:
         return f"ElevenLabsRealtimeSTT(error={self.error!r})"
@@ -69,9 +76,18 @@ class ElevenLabsRealtimeSTT:
                 msg = json.loads(raw)
                 kind = msg.get("message_type")
                 if kind in ("committed_transcript", "committed_transcript_with_timestamps"):
+                    self.latest_partial = ""
                     text = msg.get("text")
                     if isinstance(text, str) and text.strip():
                         await self._finals.put(text.strip())
+                elif kind == "partial_transcript":
+                    text = msg.get("text")
+                    if isinstance(text, str):
+                        cleaned = text.strip()
+                        self.latest_partial = cleaned
+                        if cleaned and self._on_partial is not None:
+                            with contextlib.suppress(Exception):
+                                self._on_partial(cleaned)
                 elif kind in _ERROR_TYPES:
                     self.error = str(kind)
                     break

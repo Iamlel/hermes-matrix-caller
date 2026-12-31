@@ -50,7 +50,7 @@ python3 -m venv ~/.local/share/matrix-caller/venv
 # ~/.local/share/matrix-caller/venv/bin/pip install ".[native,vosk,elevenlabs]"
 ```
 
-This provides the `matrix-caller-controller` CLI (`check`, `run`, `release-fence`). The extras have bounded version ranges; see [docs/PACKAGING.md](docs/PACKAGING.md#dependency-ranges) for the reasons and the tested versions.
+This provides the `matrix-caller-controller` CLI (`check`, `run`, `render-acks`, `release-fence`). The extras have bounded version ranges; see [docs/PACKAGING.md](docs/PACKAGING.md#dependency-ranges) for the reasons and the tested versions.
 
 ### Controller environment
 
@@ -193,6 +193,103 @@ plugins:
 - **Verify once after any ring or failed check (and why)**: a locked phone (for example iOS CallKit) can answer a bot ring without being unlocked. If that phone joins late after the bot stops ringing, or stays in the call and later drops and re-joins, the inbound watcher could see the join as `inbound`. To prevent a locked phone from skipping the check, after **any** claimed bot ring, rendezvous call, or `auth_failed` call, the controller durably records in `calls.db` (surviving restarts and reconciled on startup against past rings, rendezvous calls, and failed checks on upgrade; an unreadable store fails closed to running the verifier) that the verifier stays **on** for owner-started calls until a later owner-started call genuinely **passes** the verifier (`rtc_auth stage=verify outcome=not_skipped reason=recent_ring` or `recent_auth_failure`). Neither a skipped call nor a ring/rendezvous call passing its own check clears this state. Hanging up during the `verified` clip on a skipped call ends as `cancelled` (not `auth_failed`), so an accidental hangup does not trigger a check on the next call.
 - **Trade-off**: for calls the owner starts when skipping is active, **holding his unlocked, cross-signed device is the only factor** — there is no spoken knowledge challenge before voice context opens (comparable to texting Hermes from the same unlocked device). Everything after the grant (`origin_room` context scope, read-only voice tool fence, speech guard, realtime voice, summary, and grant revocation/teardown) is unchanged, and the model is told honestly that the spoken check was skipped for a call from the owner's verified device.
 
+## Turn-taking
+
+Natural turn-taking and speech-confirmed barge-in are enabled by default and tuned under `speech.turns`:
+
+- **Speech-confirmed barge-in (pause, then confirm)**: `EnergyVAD` tracks an adaptive ambient noise floor (slow EMA over non-speech frames, including during playback). Barge-in onset requires energy above `max(barge_abs_min_rms, floor * barge_floor_ratio)` sustained for `barge_min_speech_ms` (default `400` ms) with at least ~60% loud frames across bridged short dips (up to 120 ms). At onset, playback **pauses** at the exact frame (keeping buffered realtime audio without re-requesting) and stops only if STT reports at least `barge_min_words` (default `2`) non-acknowledgement words (ElevenLabs `partial_transcript`, Vosk partial result, or committed finals within a 2 s window) within `barge_confirm_s` (default `1.2` s). If unconfirmed, playback resumes at the exact paused frame (zero replayed or skipped frames) and logs `rtc_turns barge=false_alarm`; steady noise and two consecutive false alarms raise the learned floor so repeated noise stops pausing. A partial with `barge_min_words` non-acknowledgement words can also cut without a prior pause when recent voice energy above the adaptive floor was heard within the last ~1 s (`source=partial pause_ms=0`); if no committed final follows within 3 s, the re-guarded remainder resumes automatically (`rtc_turns barge=partial_no_final_resume`).
+- **Ignored words**: fillers (`um`, `uh`, `er`, `erm`, `ah`, `hmm`, `mm`, `mhm`, `mm-hmm`, `uh-huh`, etc.) and bracketed or parenthesised sound labels (closed or unclosed, e.g. `(background noise`, `[music]`) never count as words for barge-in or generation holds. Short acknowledgements (`yeah`, `yes`, `okay`, `ok`, `right`, `sure`, `gotcha`, `cool`, `alright`, `aha`) are excluded from cutting playback while still working as normal spoken answers (e.g. `"Okay"`). During greeting generation, short greeting/check phrases (`hello`, `hi`, `hey`, `can you hear me`, `you there`) let the greeting play instead of dropping it.
+- **Wait for the owner to finish**: ElevenLabs realtime STT defaults to `vad_silence_threshold_secs: 0.8`. On the controller side, committed finals wait `turn_grace_s` (default `0.7` s, for ~1.5 s total silence) to merge consecutive finals into one turn, extending to `turn_grace_hesitant_s` (default `1.4` s, for ~2.2 s total silence) when text ends in a hesitation (`...`, comma, or a filler/connector such as "um", "uh", "like", "and", "so", "but", "because"), and waiting `vad_silence_threshold_secs + 0.6 s` (default `1.4` s) while word-bearing partials are newer than the last final. Voice onsets and partials restart grace, capped at `turn_max_wait_s` (default `4.0` s) without partials, or up to a fixed `30 s` absolute safety cap while real-word partials keep arriving (always giving the last committed final its grace). If the owner starts talking while Hermes is generating a reply (including the opening greeting), the reply is held (also up to the fixed `30 s` safety cap while real-word partials arrive) until they finish: filler-only speech (and short greeting checks during the opener) lets the reply play; real new words drop the stale reply unheard, note that in `voice_context`, and submit the merged turn once through the existing admission ledger (one turn in flight at a time).
+- **Never lose the place**: when a reply (including a greeting) is cut by a confirmed barge-in, the already-guarded unspoken remainder is kept in call memory only (never persisted or logged, cleared at call end) and a short bounded note is included in `voice_context` (surviving one intermediate turn until asked to continue or two uninterrupted turns, re-checked by `InfoPolicy` before inclusion and re-guarded before any speech) so Hermes can continue if asked.
+- **Realtime off vs. on**: when `speech.realtime` is `"off"`, the streaming TTS/STT pipeline is untouched, while the shared VAD/barge-in confirmation, endpointing/turn-assembly, generation-time hold, place retention, and speech-guard improvements apply equally to both modes.
+- **Known turn-taking limitations**:
+  - A mid-reply TTS provider failure (`SpeechTruncated`) is still reported to Hermes as an interruption and its unspoken remainder is not resumed.
+  - If words added while Hermes is generating trigger the sensitive-request filter (`InfoPolicy.classify_request`), the entire merged turn is redirected to the typed thread and the finished answer to the first part is dropped.
+
+All `speech.turns` settings (strict types and validated ranges; defaults are the active behaviour):
+
+| Setting | Default | Range | Purpose |
+|---|---|---|---|
+| `barge_abs_min_rms` | `700.0` | `50.0`–`20000.0` | Absolute minimum RMS energy floor for barge-in onset |
+| `barge_floor_ratio` | `2.5` | `1.1`–`20.0` | Multiplier above the adaptive noise floor required for onset |
+| `barge_floor_alpha` | `0.02` | `0.001`–`0.5` | Slow EMA smoothing factor for tracking ambient non-speech RMS |
+| `barge_min_speech_ms` | `400` | `40`–`3000` | Sustained above-threshold duration (ms) to pause playback |
+| `barge_confirm_s` | `1.2` | `0.1`–`5.0` | Window (s) to confirm barge-in with real STT words before resuming |
+| `barge_min_words` | `2` | `1`–`10` | Minimum non-acknowledgement words required to confirm barge-in |
+| `vad_silence_threshold_secs` | `0.8` | `0.3`–`3.0` | ElevenLabs realtime STT server-side VAD silence threshold (s) |
+| `turn_grace_s` | `0.7` | `0.0`–`5.0` | Controller grace wait (s) after a committed final before submitting |
+| `turn_grace_hesitant_s` | `1.4` | `0.0`–`10.0` | Extended grace wait (s) for hesitant endings (`>= turn_grace_s`) |
+| `turn_max_wait_s` | `4.0` | `0.0`–`20.0` | Cap (s) on turn-assembly wait without live partials (`>= turn_grace_hesitant_s`; live real-word partials and held replies use a fixed `30 s` safety cap) |
+
+## Acknowledgements
+
+Short spoken acknowledgements (a fixed neutral set: `"Mm."`, `"Mhm."`, `"Okay."`, `"Right."`, `"Got it."`, `"Hmm, one sec."`) can fill the pause while Hermes is generating a reply so the caller does not hear dead air. They are **off by default** (`speech.acks.enabled: false`), play only post-auth on real owner turns (never on the greeting or policy redirects) when no reply has started after `delay_ms`, play at most once per turn with at least `min_gap_turns` between acked turns and no back-to-back clip repeats, skip if the reply is ready or the owner is speaking, and behave as normal interruptible playback without ever counting as a reply, entering Hermes history or `voice_context`, or setting `interrupted`.
+
+**Rendering clips once:**
+
+```bash
+matrix-caller-controller render-acks          # renders missing clips only (ElevenLabs if configured, else eSpeak)
+matrix-caller-controller render-acks --local  # force local eSpeak NG (never looks up a key or contacts ElevenLabs)
+matrix-caller-controller render-acks --force  # re-render and overwrite all WAV files
+```
+
+`render-acks` renders only missing or invalid (loader-rejected) clips by default (`--force` re-renders all), trims leading/trailing silence, RMS-normalises loudness to conversational TTS level, writes `0600` WAV files into `speech.acks.dir` (`0700`) for all acknowledgement (`ack_0.wav`–`ack_5.wav`), greeting (`greet_0.wav`–`greet_4.wav`), and hold (`hold_0.wav`) clips in one run, warns if any rendered clip exceeds `0.8 s`, retries once and refuses (without writing) any clip over `1.2 s`, reports per-clip failures without aborting the rest (exiting non-zero if any failed), and prints only file names and durations/status. **`render-acks` is the only command that contacts ElevenLabs for local clips** (sending only the fixed neutral phrases once); live calls load the known clips (up to `1.2 s` each) once at startup from disk and never contact any provider for them. **Restart `matrix-caller-controller` after running `render-acks`** (or editing clip files) so the running controller picks up the clips. Missing or unreadable clips are skipped individually, and if no usable clip remains, acknowledgements are silently disabled with one metadata-only log line (`rtc_turns ack=disabled reason=...`) and never break a call.
+
+**Rollback note:** older versions of `matrix-caller` reject `speech.acks` as an unknown config key; remove the `speech.acks` block from `config.yaml` before rolling back to an older release.
+
+| Setting (`speech.acks`) | Default | Range / Type | Purpose |
+|---|---|---|---|
+| `enabled` | `false` | `bool` | Enable local spoken acknowledgements while Hermes thinks |
+| `dir` | `speech/acks` | relative path | Directory inside the profile home holding rendered ack/greeting WAVs |
+| `delay_ms` | `700` | `200`–`3000` (int) | Wait (ms) after turn submission before playing an ack |
+| `min_gap_turns` | `1` | `0`–`5` (int) | Minimum non-acked owner turns required between acked turns |
+
+## Instant greetings
+
+Set `speech.greetings.enabled: true` (off by default: `false`; strict boolean) to replace the slow model opener turn on owner-started calls with an instant local greeting clip in Hermes's voice:
+
+```yaml
+plugins:
+  entries:
+    matrix-caller:
+      settings:
+        speech:
+          greetings:
+            enabled: true
+```
+
+- **Owner-started calls** (`inbound`, with no `result_summary` or `opening_message`): after the caller check (or owner-skip) and the post-auth guard (`call.open_at`) pass, the controller plays one randomly chosen short local clip (`greet_0.wav`–`greet_4.wav`: `"Go ahead."`, `"What's up?"`, `"I'm listening."`, `"Yeah?"`, `"I'm here."`) and skips the model opener turn completely (no `open_` submission, no admission, nothing posted to the chat). If the owner has already started speaking, the clip is skipped. The in-call system note (`pre_llm_call`) tells Hermes a short greeting was already played so it answers directly instead of greeting again.
+- **Hermes-started calls** (`ring`, `rendezvous`, or any call with `result_summary` or `opening_message`): after auth and `call.open_at`, the controller plays a short local hold clip (`hold_0.wav`: `"Hey, one sec."`, skipped if the owner is already speaking) and then runs the existing model opener turn to deliver the actual news. If that opener reply is never spoken (owner barged in or call ended before speech), it is recorded as unheard (`spoken_chars=0`) and explicitly marked `(not spoken)` in the follow-up context/thread summary so it does not sit in the thread looking as if it was spoken.
+- **Fail-soft fallback**: greeting and hold clips are stored beside ack clips in `speech.acks.dir` and loaded once at startup. If the directory or clip set for a call kind is missing or invalid, the controller logs one metadata-only warning (`rtc_turns greeting=...`) and falls back to the base model opener behaviour for that call kind without breaking the call.
+- **Re-rendering clips**: `matrix-caller-controller render-acks` renders any missing `ack_*`, `greet_*`, and `hold_*` clips into `speech.acks.dir` without overwriting existing files (pass `--force` to re-render all, and `--local` to force local eSpeak NG). Restart both `matrix-caller-controller` (to load the clips and config) and the Hermes gateway (so `pre_llm_call` reflects `speech.greetings.enabled`).
+- **Rollback note**: older versions of `matrix-caller` reject `speech.greetings` as an unknown config key; remove the `speech.greetings` block from `config.yaml` before rolling back to an older release.
+
+## Briefing calls
+
+Set `handoff.enabled: true` (off by default: `false`) to treat voice calls as briefings: talk through tasks by voice, hang up, and have Hermes immediately execute the work in the typed thread.
+
+```yaml
+plugins:
+  entries:
+    matrix-caller:
+      settings:
+        handoff:
+          enabled: true
+```
+
+- **During the call**: tool permissions are completely unchanged (the read-only voice fence remains enforced by `pre_tool_call` on every voice turn). The in-call turn note (`pre_llm_call`) tells Hermes that tools are limited during the call, to gather the owner's tasks (noting anything needing blocked tools as a task for after hangup), ask short clarifying questions, briefly confirm the task list before hangup, say the work starts after the call, and report back by message when done (calling back only if explicitly asked).
+- **After hangup**: for calls that reached `active` with at least one delivered or unconfirmed owner turn and ended normally (`completed` or `max_duration`), the controller waits (bounded up to `120 s` with exponential backoff `0.2 s` → `5 s`, reconciling any saved receipts) until the call is terminal **and** every voice admission for the thread is closed so `voice_fence()` returns `None`, then re-verifies that the call room roster is still strictly `{owner, bot}` (fail-closed). It then submits one fixed-text automated handoff message as a normal (non-admission, non-`voice-live`, non-`finite`) owner-thread message instructing Hermes to:
+  1. post a short numbered task list of what the owner asked for on the call (only from what the owner said, never from opener or quoted job data — or say there were no tasks),
+  2. carry out those tasks right away with its normal tools and interactive approval flow in the typed thread (or, if owner words were heard but cut off before delivery at hangup, **wait for the owner's OK in the thread** before doing any work), and
+  3. report the result in the thread by message when done — placing a follow-up call (`call_me_matrix` with a short `result_summary`) **only** if the owner explicitly asked to be called back. If any requests were redirected to text during the call, the handoff also instructs Hermes to ask the owner to type those requests in the thread.
+- **Fail-closed fallback**: security stops and mid-call failures (room change, second device or replaced/expired membership, lost sync, microphone failure, SFU reconnect/disconnect, audio overload, recognizer error or clean stream end, empty end detail), a failed pre-handoff room roster re-check (including pending third-party invites or knocks in any room, listed or unlisted), an unsupported bridge, or any voice admission staying pending past the bound do **not** send an unfenced handoff; the controller falls back to the fenced counts-only summary. Calls with zero delivered owner turns or non-normal outcomes (`failed`, `cancelled`, `auth_failed`, `missed`, `declined`, `thread_revoked`) never trigger a handoff. Transient `BridgeRefused` errors on handoff submission retry with exponential backoff for up to ~30 s (re-running fence and room checks on each attempt) before logging `rtc_handoff outcome=lost` and sending the counts-only summary; `BridgeUnconfirmed` is never retried and never followed by a fenced summary.
+- **Restart both processes**: both the Hermes gateway (plugin) and `matrix-caller-controller` read `handoff.enabled` at startup — restart **both** after turning `handoff.enabled` on or off so the in-call briefing notes and post-hangup handoff stay in sync.
+- **Security risks to understand before enabling**:
+  - Anything spoken on the call — **including by bystanders near the microphone** — enters the conversation and can later run with Hermes's full typed-thread tools after hangup (subject to Hermes's normal interactive approval flow in the thread).
+  - When combined with `auth.skip_for_owner_calls: true`, holding the owner's unlocked, cross-signed phone is the **only** factor protecting post-hangup tool execution on owner-started calls.
+- **Rollback note**: older versions of `matrix-caller` reject `handoff` as an unknown config key and will refuse to start; remove the `handoff` block from `config.yaml` before rolling back to an older release.
+- **Default off**: with `handoff.enabled` omitted or `false`, both in-call notes and post-hangup counts-only summaries are byte-identical to prior releases.
+
 ## Configuration Reference
 
 See [plugin.yaml](plugin.yaml) for the full schema and [examples/config.example.yaml](examples/config.example.yaml) for a complete `example.org` template. Summary of `plugins.entries.matrix-caller.settings`:
@@ -201,6 +298,7 @@ See [plugin.yaml](plugin.yaml) for the full schema and [examples/config.example.
 - `eligible_rooms`: list of `{room_id, enabled}` entries for opt-in calling by exact room ID. Every enabled room must also appear in the text gateway's `MATRIX_ALLOWED_ROOMS` (copied into the controller environment, see above) and in `room.json`.
 - `auto_rooms`: boolean (default `false`). When `true` (requires `ring.inbound: true` and `room.json` v4 with `"auto_rooms": true`), also allows owner-initiated inbound calls in any unlisted room that passes the full live 1:1 private Megolm checks, including refusing pending third-party invites/knocks on unlisted rooms (up to 256 shared unlisted rooms scanned per broker OpenID request; see "Choosing call rooms" above). Cron routes and bot-first rings stay limited to `eligible_rooms`.
 - `ring`: durable bot-first ringing (`enabled`, `request_ttl_s`, `max_per_hour`, `max_per_day`, `decline_cooldown_s`) and owner-initiated calling (`inbound: true`).
+- `handoff`: optional post-call briefing handoff (`enabled` boolean, default `false`; see "Briefing calls" above).
 - `rtc`: `server_name`, `origin` (`https://...`), `sfu_url` (`wss://.../livekit/sfu`), `assignment_file` (relative to the Hermes profile home, e.g. `rtc-native/room.json`).
 - `auth`: `verifier: mental_math` (or `none`), `mode: env`, `rule_env: MATRIX_CALLER_AUTH_RULE` (the secret's name; see "Caller-check rule lookup" above), `inputs`, `answer_digits`, `max_attempts`, and optional `skip_for_owner_calls` (strict boolean, default `false`; requires a configured verifier, not `none`). Never put the rule itself in `config.yaml`. See "Skipping the check on calls you start" above for exact scope, the durable verify-once-after-ring-or-failure rule, and the single-factor trade-off.
 - `speech`:
@@ -208,6 +306,9 @@ See [plugin.yaml](plugin.yaml) for the full schema and [examples/config.example.
   - **You supply the local speech runtime.** `espeak_root` must hold an eSpeak NG install tree with `usr/bin/espeak-ng` and `usr/lib/x86_64-linux-gnu/espeak-ng-data` (the controller runs that binary as a child process with a fixed argument list); `vosk_model_dir` must hold a Vosk model; `prompt_pack_dir` must hold the pre-rendered WAV clips listed in `matrix_caller/speech/base.py` (`PromptPack.REQUIRED`). The `vosk` Python package, including its native library, comes from PyPI through the `vosk` extra (`>=0.3.45,<0.4`). This repository ships no binaries or models, does not download, build or pin eSpeak NG, a Vosk model or the clips, and names no source or checksum for them: obtain them from sources you trust. No command here renders the clips (`speech/espeak_local.py` has an unwired `prepare_prompts` helper).
   - Optional post-auth cloud speech: `provider: elevenlabs` (requires `voice_id`) for post-auth TTS and/or `stt_provider: elevenlabs` (optional `language_code`) for post-auth STT. The API key comes only from `ELEVENLABS_API_KEY` through Hermes's secret route (see "ElevenLabs key lookup" above; old key files are no longer read). Any missing/invalid key, network error, timeout, or quota failure **fails open to local eSpeak/Vosk** with a fixed metadata-only log code. Pre-auth digit recognition always stays local.
   - Experimental, opt-in low-latency speech: `realtime: "on"` (default `"off"`). Uses the same configured providers and key; it adds no vendor and no dependency. After the whole Hermes reply has passed the speech guard, it is synthesized sentence by sentence and played as audio arrives, instead of after the whole reply has been synthesized. A caller barge-in, hangup, cancel or thread revoke stops the provider stream. Look-ahead is bounded (2 s of audio). A provider fault before any audio re-speaks the reply locally. A fault after audio stops the reply (no replay) and records it as interrupted. A cloud recognizer gets a non-blocking, bounded feed so network sends do not block the audio loop during normal streaming (switching to local recognition after a backlog overflow still awaits closing the provider socket, so a fully stalled uplink can still stall the audio loop or fail the call). Hermes still writes every reply, and the provider never sees tools, history or context. Offline-tested only: no live provider or handset latency has been measured.
+  - Natural turn-taking and barge-in tuning: optional `turns` mapping (`barge_abs_min_rms`, `barge_floor_ratio`, `barge_floor_alpha`, `barge_min_speech_ms`, `barge_confirm_s`, `barge_min_words`, `vad_silence_threshold_secs`, `turn_grace_s`, `turn_grace_hesitant_s`, `turn_max_wait_s`; see "Turn-taking" above).
+  - Spoken acknowledgements while Hermes thinks: optional `acks` mapping (`enabled` default `false`, `dir` default `speech/acks`, `delay_ms` `200`–`3000`, `min_gap_turns` `0`–`5`; see "Acknowledgements" above).
+  - Instant local greetings and hold clips: optional `greetings` mapping (`enabled` strict bool, default `false`; uses clips in `speech.acks.dir` rendered by `render-acks`; see "Instant greetings" above).
 - `limits`: `ring_timeout_s`, `max_call_s`, `dedupe_window_s`.
 
 Validate configuration offline before starting the controller:

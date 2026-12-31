@@ -69,6 +69,9 @@ class OwnerBridge(Protocol):
                      interrupted: bool = False, timeout: float = 180.0, on_target: TargetCallback | None = None,
                      on_receipt: ReceiptCallback | None = None) -> BridgeReply: ...
 
+    async def submit_thread_message(self, *, session_id: str, text: str, submission_id: str,
+                                    on_target: TargetCallback | None = None) -> BridgeReply: ...
+
     async def receipt(self, *, session_id: str, admission_id: str) -> str: ...
 
 
@@ -128,6 +131,34 @@ class HermesGatewayBridge:
         except BridgeError:
             raise
         except Exception as exc:
+            raise BridgeUnconfirmed(f"owner connection failed: {type(exc).__name__}") from None
+
+    async def submit_thread_message(self, *, session_id: str, text: str, submission_id: str,
+                                    on_target: TargetCallback | None = None) -> BridgeReply:
+        """Submit a normal (non-voice, non-finite) message to the bound owner thread and return once the
+        owner commits its receipt. Never passes ``surface='voice-live'``, ``finite=True``, ``voice_turn``
+        or ``unattended``; the bound thread keeps its normal tools and interactive approval flow.
+
+        Failures before ``prompt.submit`` is sent (discovery, ticket, connect) raise ``BridgeRefused`` so
+        callers can retry safely; anything after ``prompt.submit`` is attempted stays ``BridgeUnconfirmed``."""
+        sent = False
+
+        def mark_sent() -> None:
+            nonlocal sent
+            sent = True
+
+        try:
+            async with self._connect() as client:
+                if self._require_gate:
+                    await require_owner_gate(client)
+                return await self._submit_thread_message(
+                    client, session_id, text, submission_id, on_target, on_send=mark_sent
+                )
+        except BridgeError:
+            raise
+        except Exception as exc:
+            if not sent:
+                raise BridgeRefused(f"owner connection failed before submit: {type(exc).__name__}") from None
             raise BridgeUnconfirmed(f"owner connection failed: {type(exc).__name__}") from None
 
     async def receipt(self, *, session_id: str, admission_id: str) -> str:
@@ -205,6 +236,45 @@ class HermesGatewayBridge:
             if status == "terminal":
                 return BridgeReply("", admission_id, settled_without_text=True)
             raise BridgeUnconfirmed(f"completion not observed (owner status {status})") from None
+
+    async def _submit_thread_message(self, client: Any, session_id: str, text: str, submission_id: str,
+                                     on_target: TargetCallback | None,
+                                     on_send: Callable[[], None] | None = None) -> BridgeReply:
+        try:
+            attached = await client.rpc("session.resume", session_id=session_id)
+        except Exception as exc:
+            raise BridgeRefused(f"could not attach to the bound thread: {_reason(exc)}") from None
+        target = (attached or {}).get("session_id")
+        if not isinstance(target, str) or not target:
+            raise BridgeRefused("owner did not confirm the attached session")
+        if target != session_id and on_target is None:
+            raise BridgeRefused("owner resumed a different session than the bound thread; refusing (compaction)")
+        if on_target is not None:
+            try:
+                on_target(target)
+            except BridgeRefused:
+                raise
+            except Exception as exc:
+                raise BridgeRefused(f"handoff target check failed ({type(exc).__name__}); "
+                                    "nothing submitted") from None
+        # Normal owner-thread submission: no `surface='voice-live'`, no `finite=True` (so Hermes's normal
+        # approval flow works in the thread), never `voice_turn`, never `unattended`.
+        params: dict[str, Any] = {"session_id": target, "text": text, "submission_id": submission_id}
+        if on_send is not None:
+            on_send()
+        try:
+            receipt = await client.rpc("prompt.submit", **params)
+        except Exception as exc:
+            reason = _reason(exc)
+            if reason in REFUSED_BEFORE_COMMIT:
+                raise BridgeRefused(reason) from None
+            raise BridgeUnconfirmed(f"owner did not confirm: {reason}") from None
+        if (receipt or {}).get("voice_stopped") is True:
+            raise BridgeRefused("voice_stopped: the owner admitted nothing")
+        admission_id = (receipt or {}).get("admission_id")
+        if not isinstance(admission_id, str) or not admission_id:
+            raise BridgeUnconfirmed("owner receipt had no admission id")
+        return BridgeReply("", admission_id, settled_without_text=(receipt or {}).get("status") == "terminal")
 
     async def _collect(self, client: Any, admission_id: str, timeout: float) -> BridgeReply:
         deltas: list[str] = []

@@ -120,7 +120,7 @@ def peer_dev(tmp_path, machine, **flags):
 
 @pytest.fixture
 def start_env(monkeypatch):
-    """Patch everything ``start()`` imports inside its body."""
+    """Patch everything ``start`` imports inside its body."""
     env = SimpleNamespace(sessions=[], timeouts=[], dbs=[], stores=[], apis=[],
                           clients=[], machines=[], machine_kwargs={})
 
@@ -272,7 +272,7 @@ def test_fetch_device_rejects_changed_identity(tmp_path, checker):
 
 
 # --------------------------------------------------------------------------- #
-# start() fail-closed wiring
+# start fail-closed wiring
 # --------------------------------------------------------------------------- #
 def test_start_fails_closed_when_self_not_cross_signed(tmp_path, checker, start_env):
     checker.result = False

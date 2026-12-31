@@ -283,8 +283,29 @@ class CloudFallbackSTT:
         self._using_local = False
         self._local_started = False
         self._closed = False
+        self.switched_mid_call = False
         self._switch_lock = asyncio.Lock()
         self._switched = asyncio.Event()
+        self._on_partial: Callable[[str], None] | None = None
+
+    def set_partial_callback(self, callback: Callable[[str], None] | None) -> None:
+        self._on_partial = callback
+        primary_cb = getattr(self._primary, "set_partial_callback", None)
+        if callable(primary_cb):
+            primary_cb(self._emit_primary_partial if callback is not None else None)
+        local_cb = getattr(self._local, "set_partial_callback", None)
+        if callable(local_cb):
+            local_cb(self._emit_local_partial if callback is not None else None)
+
+    def _emit_primary_partial(self, text: str) -> None:
+        if not self._closed and not self._using_local and self._on_partial is not None:
+            with contextlib.suppress(Exception):
+                self._on_partial(text)
+
+    def _emit_local_partial(self, text: str) -> None:
+        if not self._closed and self._using_local and self._on_partial is not None:
+            with contextlib.suppress(Exception):
+                self._on_partial(text)
 
     def __repr__(self) -> str:
         return "CloudFallbackSTT()"
@@ -302,6 +323,8 @@ class CloudFallbackSTT:
                 if self._closed:
                     with contextlib.suppress(Exception):
                         await self._local.close()
+            if stage != "stt_start":
+                self.switched_mid_call = True
             self._using_local = True
             self._switched.set()
 
@@ -400,6 +423,7 @@ def build_stt_factory(
     *,
     stt_provider: str,
     language_code: str | None = None,
+    vad_silence_threshold_secs: float = 0.8,
     key_loader: Callable[[], str] | None = None,
     wrap_primary: Callable[[StreamingRecognizer], StreamingRecognizer] | None = None,
 ) -> Callable[[], StreamingRecognizer]:
@@ -418,7 +442,11 @@ def build_stt_factory(
         local = local_factory()
         try:
             key = _load_key(key_loader)
-            primary = ElevenLabsRealtimeSTT(key, language_code=lang)
+            primary = ElevenLabsRealtimeSTT(
+                key,
+                language_code=lang,
+                vad_silence_threshold_secs=vad_silence_threshold_secs,
+            )
         except SpeechKeyError as exc:
             logger.info("rtc_speech stage=stt_configure outcome=local_fallback reason=%s", exc.reason)
             return local

@@ -25,8 +25,9 @@ from .policy import PolicyConfigError, VoicePolicy
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["CORE_AUTH_KEYS", "VERIFIERS", "VERIFIER_AUTH_KEYS", "ConfigError", "CronRoute", "EligibleRoom", "Limits",
-           "QuietHours", "Recipient", "RingSettings", "Settings", "load_settings"]
+__all__ = ["CORE_AUTH_KEYS", "VERIFIERS", "VERIFIER_AUTH_KEYS", "AckSettings", "ConfigError", "CronRoute",
+           "EligibleRoom", "GreetingSettings", "HandoffSettings", "Limits", "QuietHours", "Recipient",
+           "RingSettings", "Settings", "TurnSettings", "load_settings"]
 
 TRANSPORTS = ("matrixrtc", "loopback")
 #: ``auth.verifier`` values. "none" (the default) selects ``DenyVerifier``, which never grants.
@@ -43,7 +44,7 @@ VERIFIER_AUTH_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
 _AUTH_KEYS = CORE_AUTH_KEYS.union(*VERIFIER_AUTH_KEYS.values())
 _TOP_KEYS = {"recipients", "default_recipient", "allowed_origin_platforms", "auth", "voice_policy",
              "cron_routes", "limits", "transport", "speech", "owner_trial_id", "rtc", "eligible_rooms", "ring",
-             "auto_rooms"}
+             "auto_rooms", "handoff"}
 _MXID = re.compile(r"@[a-z0-9._=/+-]+:[a-z0-9.-]+(?::[0-9]{1,5})?", re.ASCII)
 _ROOM = re.compile(r"![!-~]{1,254}", re.ASCII)
 _DEVICE = re.compile(r"[A-Za-z0-9._-]{1,128}", re.ASCII)
@@ -129,6 +130,46 @@ class Limits:
 
 
 @dataclass(frozen=True)
+class TurnSettings:
+    """Natural turn-taking, adaptive barge-in, and endpointing settings under ``speech.turns``."""
+
+    barge_abs_min_rms: float = 700.0
+    barge_floor_ratio: float = 2.5
+    barge_floor_alpha: float = 0.02
+    barge_min_speech_ms: int = 400
+    barge_confirm_s: float = 1.2
+    barge_min_words: int = 2
+    vad_silence_threshold_secs: float = 0.8
+    turn_grace_s: float = 0.7
+    turn_grace_hesitant_s: float = 1.4
+    turn_max_wait_s: float = 4.0
+
+
+@dataclass(frozen=True)
+class AckSettings:
+    """Local spoken acknowledgement clip settings under ``speech.acks``."""
+
+    enabled: bool = False
+    dir: str = "speech/acks"
+    delay_ms: int = 700
+    min_gap_turns: int = 1
+
+
+@dataclass(frozen=True)
+class GreetingSettings:
+    """Local instant greeting and hold clip settings under ``speech.greetings``."""
+
+    enabled: bool = False
+
+
+@dataclass(frozen=True)
+class HandoffSettings:
+    """Post-call briefing handoff settings under ``handoff``."""
+
+    enabled: bool = False
+
+
+@dataclass(frozen=True)
 class Settings:
     recipients: Mapping[str, Recipient]
     default_recipient: str
@@ -151,6 +192,14 @@ class Settings:
     #: Optional automatic call rooms: allow owner-initiated inbound calls in any unlisted room that passes the full
     #: 1:1 private Megolm checks live at call time. Cron routes and bot-first rings stay limited to ``eligible_rooms``.
     auto_rooms: bool = False
+    #: Turn-taking and barge-in parameters parsed from ``speech.turns``.
+    turns: TurnSettings = field(default_factory=TurnSettings)
+    #: Spoken acknowledgement clip parameters parsed from ``speech.acks``.
+    acks: AckSettings = field(default_factory=AckSettings)
+    #: Instant greeting and hold clip parameters parsed from ``speech.greetings``.
+    greetings: GreetingSettings = field(default_factory=GreetingSettings)
+    #: Post-call briefing handoff parameters parsed from ``handoff``.
+    handoff: HandoffSettings = field(default_factory=HandoffSettings)
 
     @property
     def skip_for_owner_calls(self) -> bool:
@@ -306,7 +355,75 @@ def _ring_settings(raw: Any) -> RingSettings:
 
 
 _SPEECH_KEYS = {"provider", "stt_provider", "voice_id", "language_code", "prompt_pack_dir", "vosk_model_dir",
-                "espeak_root", "realtime"}
+                "espeak_root", "realtime", "turns", "acks", "greetings"}
+_TURN_KEYS = {
+    "barge_abs_min_rms",
+    "barge_floor_ratio",
+    "barge_floor_alpha",
+    "barge_min_speech_ms",
+    "barge_confirm_s",
+    "barge_min_words",
+    "vad_silence_threshold_secs",
+    "turn_grace_s",
+    "turn_grace_hesitant_s",
+    "turn_max_wait_s",
+}
+_ACK_KEYS = {"enabled", "dir", "delay_ms", "min_gap_turns"}
+_GREETING_KEYS = {"enabled"}
+_HANDOFF_KEYS = {"enabled"}
+
+
+def _turn_settings(raw: Any) -> TurnSettings:
+    entry = _mapping(raw, "speech.turns")
+    _only(entry, _TURN_KEYS, "speech.turns")
+    grace = _number(entry, "turn_grace_s", "speech.turns", 0.7, 0.0, 5.0)
+    hesitant = _number(entry, "turn_grace_hesitant_s", "speech.turns", 1.4, 0.0, 10.0)
+    max_wait = _number(entry, "turn_max_wait_s", "speech.turns", 4.0, 0.0, 20.0)
+    if hesitant < grace:
+        raise ConfigError("speech.turns.turn_grace_hesitant_s must be >= turn_grace_s")
+    if max_wait < hesitant:
+        raise ConfigError("speech.turns.turn_max_wait_s must be >= turn_grace_hesitant_s")
+    return TurnSettings(
+        barge_abs_min_rms=_number(entry, "barge_abs_min_rms", "speech.turns", 700.0, 50.0, 20000.0),
+        barge_floor_ratio=_number(entry, "barge_floor_ratio", "speech.turns", 2.5, 1.1, 20.0),
+        barge_floor_alpha=_number(entry, "barge_floor_alpha", "speech.turns", 0.02, 0.001, 0.5),
+        barge_min_speech_ms=_bounded_int(entry, "barge_min_speech_ms", "speech.turns", 400, 40, 3000),
+        barge_confirm_s=_number(entry, "barge_confirm_s", "speech.turns", 1.2, 0.1, 5.0),
+        barge_min_words=_bounded_int(entry, "barge_min_words", "speech.turns", 2, 1, 10),
+        vad_silence_threshold_secs=_number(entry, "vad_silence_threshold_secs", "speech.turns", 0.8, 0.3, 3.0),
+        turn_grace_s=grace,
+        turn_grace_hesitant_s=hesitant,
+        turn_max_wait_s=max_wait,
+    )
+
+
+def _ack_settings(raw: Any) -> AckSettings:
+    entry = _mapping(raw, "speech.acks")
+    _only(entry, _ACK_KEYS, "speech.acks")
+    enabled = _bool(entry, "enabled", "speech.acks", False)
+    dir_val = entry.get("dir", "speech/acks")
+    if (not isinstance(dir_val, str) or not dir_val or dir_val != dir_val.strip()
+            or dir_val.startswith(("/", "~")) or "\\" in dir_val or "\x00" in dir_val
+            or any(part in ("", ".", "..") for part in dir_val.split("/"))):
+        raise ConfigError("speech.acks.dir must be a relative directory path inside the profile home")
+    return AckSettings(
+        enabled=enabled,
+        dir=dir_val,
+        delay_ms=_bounded_int(entry, "delay_ms", "speech.acks", 700, 200, 3000),
+        min_gap_turns=_bounded_int(entry, "min_gap_turns", "speech.acks", 1, 0, 5),
+    )
+
+
+def _greeting_settings(raw: Any) -> GreetingSettings:
+    entry = _mapping(raw, "speech.greetings")
+    _only(entry, _GREETING_KEYS, "speech.greetings")
+    return GreetingSettings(enabled=_bool(entry, "enabled", "speech.greetings", False))
+
+
+def _handoff_settings(raw: Any) -> HandoffSettings:
+    entry = _mapping(raw, "handoff")
+    _only(entry, _HANDOFF_KEYS, "handoff")
+    return HandoffSettings(enabled=_bool(entry, "enabled", "handoff", False))
 
 
 def load_settings(raw: Mapping[str, Any]) -> Settings:
@@ -414,8 +531,12 @@ def load_settings(raw: Mapping[str, Any]) -> Settings:
 
     speech = _mapping(raw.get("speech"), "speech")
     _only(speech, _SPEECH_KEYS, "speech")
-    if any(not isinstance(v, str) for v in speech.values()):
+    if any(k not in ("turns", "acks", "greetings") and not isinstance(v, str) for k, v in speech.items()):
         raise ConfigError("speech values must be strings")
+    turns = _turn_settings(speech.get("turns"))
+    acks = _ack_settings(speech.get("acks"))
+    greetings = _greeting_settings(speech.get("greetings"))
+    speech_strings = {k: v for k, v in speech.items() if k not in ("turns", "acks", "greetings")}
 
     rtc: RtcProfile | None = None
     if raw.get("rtc") is not None:
@@ -425,6 +546,7 @@ def load_settings(raw: Mapping[str, Any]) -> Settings:
             raise ConfigError(f"rtc: {exc}") from None
     eligible = _eligible_rooms(raw.get("eligible_rooms"))
     ring = _ring_settings(raw.get("ring"))
+    handoff = _handoff_settings(raw.get("handoff"))
     auto_rooms = _bool(raw, "auto_rooms", "settings", False)
     if (ring.enabled or ring.inbound) and not any(room.enabled for room in eligible):
         raise ConfigError("ring needs at least one enabled eligible room")
@@ -435,6 +557,6 @@ def load_settings(raw: Mapping[str, Any]) -> Settings:
     return Settings(
         recipients=recipients, default_recipient=str(default), allowed_origin_platforms=tuple(platforms),
         voice_policy=voice_policy, blocked_terms=tuple(blocked), cron_routes=routes, limits=limits,
-        transport=transport, speech=speech, owner_trial_id=owner_trial_id,
+        transport=transport, speech=speech_strings, owner_trial_id=owner_trial_id,
         auth_config=MappingProxyType(copy.deepcopy(dict(auth))), rtc=rtc, eligible_rooms=eligible, ring=ring,
-        auto_rooms=auto_rooms)
+        auto_rooms=auto_rooms, turns=turns, acks=acks, greetings=greetings, handoff=handoff)

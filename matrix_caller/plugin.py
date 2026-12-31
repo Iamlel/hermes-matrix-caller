@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 PLUGIN_NAME = "matrix-caller"
 SETTINGS_KEYS = ("recipients", "default_recipient", "allowed_origin_platforms", "auth", "voice_policy",
                  "cron_routes", "limits", "transport", "speech", "owner_trial_id", "rtc", "eligible_rooms", "ring",
-                 "auto_rooms")
+                 "auto_rooms", "handoff")
 VOICE_TURN_NOTE = (
     "[matrix-caller] A live, authenticated voice call is attached to this thread. Replies are spoken "
     "aloud: keep them short and plain. Voice policy (enforced in code): destructive actions, spending, "
@@ -47,6 +47,26 @@ VOICE_TURN_NOTE_NEUTRAL = (
     "as the user, account or security changes, shell/code/browser use and sensitive disclosures are "
     "text-only. For those, say they must be continued in the typed thread after the call."
 )
+_VOICE_BRIEFING_BODY = (
+    "Replies are spoken aloud: keep them short and plain. Tools are limited during the call (enforced "
+    "in code: destructive actions, spending, sending or posting as the user, account or security "
+    "changes, shell/code/browser use and sensitive disclosures are blocked while on the call). Treat "
+    "this call as a briefing: gather the owner's tasks, note anything needing blocked tools as a task "
+    "to do after hangup, ask short clarifying questions, confirm the task list back briefly before "
+    "the owner hangs up, and say the work starts after the call. When the work is done, report back "
+    "in the thread by message; place a call back only if the owner explicitly asked for one."
+)
+VOICE_TURN_NOTE_BRIEFING = (
+    "[matrix-caller] A live, authenticated voice call is attached to this thread. " + _VOICE_BRIEFING_BODY
+)
+VOICE_TURN_NOTE_SKIPPED_BRIEFING = (
+    "[matrix-caller] A live voice call started from the owner's verified device (spoken call check "
+    "skipped) is attached to this thread. " + _VOICE_BRIEFING_BODY
+)
+VOICE_TURN_NOTE_NEUTRAL_BRIEFING = (
+    "[matrix-caller] A live voice call is attached to this thread. " + _VOICE_BRIEFING_BODY
+)
+VOICE_TURN_NOTE_GREETING_SUFFIX = " A short greeting was already played; don't greet again."
 
 CALL_ME_SCHEMA = {
     "name": "call_me_matrix",
@@ -217,7 +237,8 @@ class CallerPlugin:
         fence = self.store.voice_fence(session_id=str(session_id or ""), route_key=_route_key(), now=time.time())
         if fence is None:
             return None
-        decision = self.voice_policy.decide(tool_name, args if isinstance(args, dict) else {})
+        briefing = bool(self.settings is not None and self.settings.handoff.enabled)
+        decision = self.voice_policy.decide(tool_name, args if isinstance(args, dict) else {}, briefing=briefing)
         if decision.allowed:
             return None
         logger.info("matrix-caller: blocked %s (%s)", tool_name, fence)
@@ -231,11 +252,25 @@ class CallerPlugin:
             return None
         if fence is None:
             return None
+        briefing = bool(self.settings is not None and self.settings.handoff.enabled)
+        greetings_on = bool(self.settings is not None and self.settings.greetings.enabled)
+        greeting_played = False
+        if greetings_on:
+            try:
+                greeting_played = self.store.is_fence_greeting_played(fence)
+            except Exception:
+                greeting_played = False
+        suffix = VOICE_TURN_NOTE_GREETING_SUFFIX if greeting_played else ""
         try:
             skipped = self.store.is_fence_auth_skipped(fence)
         except Exception:
-            return {"context": VOICE_TURN_NOTE_NEUTRAL}
-        return {"context": VOICE_TURN_NOTE_SKIPPED if skipped else VOICE_TURN_NOTE}
+            base = VOICE_TURN_NOTE_NEUTRAL_BRIEFING if briefing else VOICE_TURN_NOTE_NEUTRAL
+            return {"context": base + suffix}
+        if briefing:
+            base = VOICE_TURN_NOTE_SKIPPED_BRIEFING if skipped else VOICE_TURN_NOTE_BRIEFING
+        else:
+            base = VOICE_TURN_NOTE_SKIPPED if skipped else VOICE_TURN_NOTE
+        return {"context": base + suffix}
 
     def post_compaction(self, session_id: str = "", old_session_id: str = "", **kwargs: Any) -> None:
         try:

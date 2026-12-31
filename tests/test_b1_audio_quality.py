@@ -14,7 +14,8 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from test_controller import FakeBridge, FakeSynth, _authenticated, build, decode, env, marker, queue_call  # noqa: F401
+from test_controller import (FakeBridge, FakeSynth, _authenticated, build, decode, env, marker, queue_call,  # noqa: F401
+                             wait_heard)
 
 from matrix_caller.audio import frames, resample, resample_slices
 from matrix_caller.config import load_settings
@@ -58,7 +59,7 @@ class MarkerConversation(VoskConversation):
 
 
 class FailingPrimarySTT:
-    """Minimal cloud-STT double that fails on start() or on feed() to drive CloudFallbackSTT failover."""
+    """Minimal cloud-STT double that fails on start or on feed to drive CloudFallbackSTT failover."""
 
     sample_rate = 16000
 
@@ -204,8 +205,7 @@ async def test_full_call_with_threaded_recognizer_hangs_up_cleanly(env):  # noqa
     async def phone(p):
         at = await _authenticated(p)
         await p.send(marker("TXT:", "a benign question"))
-        await asyncio.sleep(0.5)
-        assert any(decode(f).startswith("TTS:Noted.") for f in p.heard[at:])
+        await wait_heard(p, "TTS:Noted.", after=at)
         await p.hang_up()
 
     controller, _ = build(env, phone, bridge=bridge, synth=synth)

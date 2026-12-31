@@ -55,8 +55,15 @@ config_schema:
       default. enabled, request_ttl_s (30-120), max_per_hour (1-6), max_per_day (1-24),
       decline_cooldown_s (0-86400), inbound (the owner starts the call and the bot answers after the
       caller check).
+  handoff:
+    type: dict
+    description: >-
+      Post-call briefing handoff (optional, off by default). enabled (bool, default false): treat
+      calls as briefings and, after hangup once the call is terminal and all voice admissions are
+      closed, submit one unfenced automated handoff message to the bound thread so Hermes posts the
+      task list, carries out the work with normal tools and approvals, and reports back by message.
   voice_policy: {type: dict, description: "Read-only allowlist and blocked categories"}
   cron_routes: {type: dict, description: "Opt-in Hermes cron job ID to pinned existing thread and enrolled recipient"}
   limits: {type: dict, description: "Call, reply and dedupe limits"}
   transport: {type: str, default: matrixrtc, choices: [matrixrtc, loopback]}
-  speech: {type: dict, description: "Local speech runtime paths (relative to the profile home) and optional post-auth provider settings"}
+  speech: {type: dict, description: "Local speech runtime paths (relative to the profile home), optional post-auth provider settings, speech.turns turn-taking/barge-in settings, speech.acks local spoken acknowledgements, and speech.greetings instant local greetings"}

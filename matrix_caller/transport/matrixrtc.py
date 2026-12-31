@@ -131,13 +131,23 @@ class MatrixCall(CallHandle):
             while not self.ended:
                 remaining = member.valid_until - time.time()
                 if remaining <= 0:
+                    self.membership_end_reason = "membership_expired"
                     break
                 async with asyncio.timeout(remaining):
                     since, events = await self._matrix.sync(self._peer.room_id, since)
-                if any(room_changed(event, self._users, reject_invites=reject_invites)
-                       or self._matrix.membership_changed(
-                           event, member, self._matrix.bot_id, self._own_member_id, self._own_event_id)
-                       for event in events):
+                if any(room_changed(event, self._users, reject_invites=reject_invites) for event in events):
+                    self.room_changed = True
+                    break
+                changed = [
+                    event for event in events
+                    if self._matrix.membership_changed(
+                        event, member, self._matrix.bot_id, self._own_member_id, self._own_event_id)
+                ]
+                if changed:
+                    is_owner_leave = getattr(self._matrix, "is_pinned_owner_leave", None)
+                    if not callable(is_owner_leave) or not all(
+                            is_owner_leave(event, member, self._peer) for event in changed):
+                        self.membership_end_reason = "membership_abnormal"
                     break
             self._end("ended", "MatrixRTC membership ended")
         except Exception:
@@ -408,6 +418,10 @@ class MatrixCall(CallHandle):
                     "peer_quality=%s e2ee=%s stats=%s", m.pre_answer_frames, m.out_frames, m.first_in_ms,
                     m.subscribed_ms, m.key_resends, m.peer_muted, m.peer_quality, ",".join(m.e2ee) or "-",
                     ",".join(f"{k}={v}" for k, v in sorted(m.stats.items())) or "-")
+
+    async def verify_room(self) -> None:
+        """Pre-handoff room check: exact {owner, bot}, room policy, and no pending invites in every room."""
+        await self._matrix.verify_room_for_handoff(self._peer)
 
     async def hangup(self) -> None:
         self._end("ended", "local hangup")

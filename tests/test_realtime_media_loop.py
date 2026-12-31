@@ -128,6 +128,18 @@ async def test_bridge_sees_identical_submissions_with_and_without_realtime(env, 
             if any(decode(f).startswith(("TTS:Hi", "SEG:Hi")) for f in p.heard):
                 break
             await asyncio.sleep(0.005)
+        # Wait until the entire greeting has finished playing on both legacy (1 frame) and realtime (streamed) paths
+        # so the caller does not barge in on the greeting before asking the question.
+        stable, prev = 0, len(p.heard)
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            cur = len(p.heard)
+            if cur == prev:
+                stable += 1
+                if stable >= 5:
+                    break
+            else:
+                prev, stable = cur, 0
         at = len(p.heard)
         await p.send(marker("TXT:", "what is on my calendar"))
         for _ in range(400):
@@ -153,6 +165,29 @@ async def test_bridge_sees_identical_submissions_with_and_without_realtime(env, 
     await run(build(rt_env, phone, bridge=rt_bridge, synth=synth, scope=scope))
     assert shape(legacy_bridge) == shape(rt_bridge)
     assert len(shape(rt_bridge)) == 3
+
+
+async def test_real_word_barge_in_during_greeting_marks_next_turn_interrupted(env):
+    """Real words spoken while the streamed greeting is still playing confirm barge-in and flag the next turn."""
+    _, _, store = env
+    rec = queue_call(store)
+    tts = FakeStreamTTS(gap_s=0.005)
+    scope, synth = realtime(tts, bounds=StreamBounds(max_ahead_ms=300))
+    bridge = TimedBridge(lambda t: "You have two meetings today.")
+
+    async def phone(p):
+        at = await authenticated(p)  # returns on the first frame while the 40-frame greeting is still streaming
+        await p.send(marker("TXT:", "what is on my calendar"))
+        await wait_heard(p, "SEG:You have", after=at)
+        await asyncio.sleep(0.05)
+        await p.hang_up()
+
+    controller = build(env, phone, bridge=bridge, synth=synth, scope=scope, pacing=0.005)
+    await run(controller)
+    opener_reply = store.replies(rec.call_id)[0]
+    assert opener_reply["interrupted"] and len(opener_reply["heard"]) < len("Hi, it's Hermes.")
+    nxt = [x for x in bridge.submissions if x["text"] == "what is on my calendar"][0]
+    assert nxt["interrupted"] is True
 
 
 async def test_failed_check_never_binds_the_scope_or_touches_a_provider(env):

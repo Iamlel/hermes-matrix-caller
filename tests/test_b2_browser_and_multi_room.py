@@ -368,14 +368,14 @@ async def test_broker_prejoin_openid_flow_for_element_web_owner(stubs, tmp_path)
                for url, body in env.rpc)
     assert broker.tickets[env.owner].member_event_id == ""
 
-    # 3) admit() binds that minted pre-membership JWT BEFORE call.member appears.
+    # 3) admit binds that minted pre-membership JWT BEFORE call.member appears.
     d_admit1 = env.broker.Decision()
     admit_req = env.request(env.owner, "WEBDEV", headers_in={"X-RTC-Authorization": f"Bearer {ex_body['jwt']}"})
     admit_status, _ = await broker.admit(admit_req, diagnostic=d_admit1)
     assert admit_status == 200 and d_admit1.kind == "native_admitted"
 
-    # 4) Once the owner device publishes a valid browser call.member, reconcile() promotes/binds the ticket
-    #    to that member_event_id and admit() still admits it.
+    # 4) Once the owner device publishes a valid browser call.member, reconcile promotes/binds the ticket
+    #    to that member_event_id and admit still admits it.
     web_ev = env.web_join_event(ROOM_A, env.owner, "WEBDEV", "$web_live")
     env.build_state(ROOM_A, owner_joins=[("WEBDEV", "$web_live", web_ev)])
     await broker.reconcile()
@@ -395,7 +395,7 @@ async def test_broker_prejoin_openid_flow_for_element_web_owner(stubs, tmp_path)
         await broker.admit(admit_req, diagnostic=d_stale)
     assert d_stale.kind == "stale_or_unbound_ticket"
 
-    # 6) Pre-membership ticket that never publishes call.member is evicted on reconcile() once expired.
+    # 6) Pre-membership ticket that never publishes call.member is evicted on reconcile once expired.
     _, oid_exp = await broker.issue_openid(env.request(env.owner, "WEBDEV"), env.owner, diagnostic=env.broker.Decision())
     _, ex_exp = await broker.exchange(
         env.request(env.owner, "WEBDEV", body={"room": ROOM_A, "device_id": "WEBDEV", "openid_token": oid_exp}),
@@ -497,7 +497,7 @@ async def test_broker_exchange_refusal_diagnostic_codes(stubs, tmp_path):
         )
     assert d.kind == "openid_unknown_or_used"
 
-    # 4) conflicting_device at exchange & eviction in reconcile()
+    # 4) conflicting_device at exchange & eviction in reconcile
     oid_web = await fresh_oid("WEBDEV")
     env.build_state(ROOM_A, owner_joins=[("PHONE", "$phone_live")])
     d = env.broker.Decision()
@@ -1133,7 +1133,7 @@ async def test_multi_room_transport_native_signaling_and_inbound_watcher(tmp_pat
         assert ev_id == "$bot_join_b"
         assert written["call"][3]["foci_preferred"][0]["livekit_alias"] == ROOM_B
 
-        # token() verifies grant["room"] == assignment.sfu_room_for(ROOM_B).
+        # token verifies grant["room"] == assignment.sfu_room_for(ROOM_B).
         def make_jwt(sfu_room):
             hdr = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode().rstrip("=")
             body_b = base64.urlsafe_b64encode(json.dumps({

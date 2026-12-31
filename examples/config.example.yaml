@@ -37,6 +37,12 @@ plugins:
           max_per_day: 10
           decline_cooldown_s: 600
           inbound: false
+        # Optional post-call briefing handoff (default false).
+        # When true, calls act as briefings and after hangup (once the call is terminal and all voice
+        # admissions are closed) one unfenced automated message asks Hermes to post the task list,
+        # carry out the tasks with normal tools and approvals, and report back in the thread by message.
+        handoff:
+          enabled: false
         rtc:
           server_name: example.org
           origin: https://matrix.example.org:8448
@@ -65,6 +71,24 @@ plugins:
           prompt_pack_dir: speech/prompts
           vosk_model_dir: speech/vosk-model
           espeak_root: speech/espeak
+          # Optional turn-taking and speech-confirmed barge-in tuning (shown with defaults):
+          turns:
+            barge_abs_min_rms: 700.0
+            barge_floor_ratio: 2.5
+            barge_floor_alpha: 0.02
+            barge_min_speech_ms: 400
+            barge_confirm_s: 1.2
+            barge_min_words: 2
+            vad_silence_threshold_secs: 0.8
+            turn_grace_s: 0.7
+            turn_grace_hesitant_s: 1.4
+            turn_max_wait_s: 4.0
+          # Optional local spoken acknowledgements while Hermes thinks (render once with `matrix-caller-controller render-acks`):
+          acks:
+            enabled: false
+            dir: speech/acks
+            delay_ms: 700
+            min_gap_turns: 1
         limits:
           ring_timeout_s: 45
           max_call_s: 900

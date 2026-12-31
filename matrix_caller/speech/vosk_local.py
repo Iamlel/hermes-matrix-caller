@@ -7,6 +7,7 @@ import contextlib
 import json
 import queue
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 __all__ = ["DIGIT_GRAMMAR", "VoskDigitRecognizer", "VoskConversation", "load_model"]
@@ -50,14 +51,20 @@ class VoskConversation:
 
     sample_rate = 16000
 
-    def __init__(self, model, *, max_backlog_frames: int = 100) -> None:  # 2 s of 20 ms frames
+    def __init__(self, model, *, max_backlog_frames: int = 100,
+                 on_partial: Callable[[str], None] | None = None) -> None:  # 2 s of 20 ms frames
         self._model = model
         self._finals: asyncio.Queue[str | None] = asyncio.Queue(maxsize=16)
         self._input: queue.Queue[bytes | None] = queue.Queue(maxsize=max_backlog_frames)
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._on_partial: Callable[[str], None] | None = on_partial
+        self.latest_partial: str = ""
         self._error: str | None = None
         self._closed = False
+
+    def set_partial_callback(self, callback: Callable[[str], None] | None) -> None:
+        self._on_partial = callback
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -88,19 +95,36 @@ class VoskConversation:
             self._post(settle, exc if isinstance(exc, Exception) else RuntimeError("recognizer worker stopped"))
             return
         self._post(settle, None)
+        last_partial = ""
         while (pcm := self._input.get()) is not None:
             try:
                 if rec.AcceptWaveform(pcm):
+                    last_partial = ""
                     text = json.loads(rec.Result()).get("text", "").strip()
                     if text:
                         self._post(self._final, text)
+                elif hasattr(rec, "PartialResult"):
+                    partial = json.loads(rec.PartialResult()).get("partial", "").strip()
+                    if partial != last_partial:
+                        last_partial = partial
+                        if partial:
+                            self._post(self._partial, partial)
             except Exception:
                 self._error = "post-auth recognizer failed"
                 return
 
+    def _partial(self, text: str) -> None:
+        if self._closed:
+            return
+        self.latest_partial = text
+        if self._on_partial is not None:
+            with contextlib.suppress(Exception):
+                self._on_partial(text)
+
     def _final(self, text: str) -> None:
         if self._closed:
             return
+        self.latest_partial = ""
         try:
             self._finals.put_nowait(text)
         except asyncio.QueueFull:

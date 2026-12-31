@@ -37,10 +37,40 @@ async def test_realtime_stt_sends_pcm_chunks_and_yields_committed_transcripts():
     q = parse_qs(urlsplit(seen["path"]).query)
     assert q["model_id"] == ["scribe_v2_realtime"] and q["audio_format"] == ["pcm_16000"]
     assert q["commit_strategy"] == ["vad"] and q["language_code"] == ["en"]
+    assert q["vad_silence_threshold_secs"] == ["0.8"]
     assert KEY not in seen["path"] and seen["key"] == KEY  # key only in the header
     assert seen["chunk"]["message_type"] == "input_audio_chunk" and seen["chunk"]["commit"] is False
     assert seen["chunk"]["sample_rate"] == 16000
     assert base64.b64decode(seen["chunk"]["audio_base_64"]) == b"\x01\x00" * 320
+
+
+async def test_realtime_stt_emits_partials_and_honours_vad_silence_threshold():
+    seen = {}
+    partials = []
+
+    async def server(ws):
+        seen["path"] = ws.request.path
+        await ws.send(json.dumps({"message_type": "session_started", "session_id": "s", "config": {}}))
+        await ws.send(json.dumps({"message_type": "partial_transcript", "text": "hold on"}))
+        await ws.send(json.dumps({"message_type": "partial_transcript", "text": "hold on a second"}))
+        await ws.send(json.dumps({"message_type": "committed_transcript", "text": "hold on a second"}))
+        await ws.wait_closed()
+
+    async with websockets.serve(server, "127.0.0.1", 0) as srv:
+        port = srv.sockets[0].getsockname()[1]
+        stt = ElevenLabsRealtimeSTT(
+            KEY,
+            url=f"ws://127.0.0.1:{port}/v1/speech-to-text/realtime",
+            vad_silence_threshold_secs=1.6,
+        )
+        stt.set_partial_callback(partials.append)
+        await stt.start()
+        assert await stt.next_final() == "hold on a second"
+        assert stt.latest_partial == ""
+        await stt.close()
+    q = parse_qs(urlsplit(seen["path"]).query)
+    assert q["vad_silence_threshold_secs"] == ["1.6"]
+    assert partials == ["hold on", "hold on a second"]
 
 
 async def test_realtime_stt_error_ends_stream_without_leaking_key():

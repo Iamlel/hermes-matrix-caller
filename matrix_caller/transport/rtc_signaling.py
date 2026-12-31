@@ -186,6 +186,42 @@ class MatrixSignaling:
         if create.get("m.federate") is not False or rules.get("join_rule") != "invite" or not matches:
             raise SignalingError("RTC requires a non-federating invite-only room with the mode's room encryption")
 
+    async def verify_no_pending_invites(self, peer: Recipient) -> None:
+        """Refuse any third-party join, invite or knock in ``peer.room_id`` (fail closed on state errors)."""
+        try:
+            result = await self.client.get(f"{self.room_path(peer.room_id)}/state")
+            result.raise_for_status()
+            snapshot = result.json()
+        except (httpx.HTTPError, ValueError):
+            raise SignalingError("room state unavailable") from None
+        if not isinstance(snapshot, list) or not all(isinstance(event, dict) for event in snapshot):
+            raise SignalingError("room state unavailable")
+        allowed = {self.bot_id, peer.matrix_user_id}
+        for event in snapshot:
+            if event.get("type") != "m.room.member":
+                continue
+            key = event.get("state_key")
+            membership = object_or_empty(event.get("content")).get("membership")
+            if key not in allowed and membership in ("join", "invite", "knock"):
+                raise SignalingError("pending_invite_or_extra_member")
+
+    async def verify_room_for_handoff(self, peer: Recipient) -> None:
+        """Pre-handoff room check: full ``verify_room`` plus refusing pending invites/knocks in every room."""
+        await self.verify_room(peer)
+        await self.verify_no_pending_invites(peer)
+
+    @staticmethod
+    def is_pinned_owner_leave(event: dict, member: Membership, peer: Recipient) -> bool:
+        """True only when ``event`` is the pinned owner member explicitly leaving the call."""
+        if event.get("type") != member.event_type or event.get("sender") != peer.matrix_user_id:
+            return False
+        content = object_or_empty(event.get("content"))
+        fields = object_or_empty(content.get("member"))
+        return (content.get("slot_id") == SLOT
+                and fields.get("id") == member.member_id
+                and fields.get("membership") == "leave"
+                and content.get(STICKY_KEY[member.event_type]) == member.member_id)
+
     async def verify_slot(self, room: str, member_type: str) -> None:
         slot = await self.request("GET", f"{self.room_path(room)}/state/{SLOT_FOR_MEMBER[member_type]}/{quote(SLOT, safe='')}")
         if not slot_open(slot):

@@ -53,6 +53,7 @@ from .native_rtc import NativeRoom
 from .origin import DM_PREFIX, OriginError, origin_room
 from .owner_trust import RoomAssignmentV2, load_assignment
 from .scheduled_calls import CRON_PLATFORM
+from .speech.acks import RENDER_PHRASES, AckPackError, load_ack_pack, load_greeting_pack, render_ack_clips
 from .speech.fallback import (
     ELEVENLABS_KEY_ENV,
     SecretGetter,
@@ -74,8 +75,8 @@ __all__ = ["InboundWatcher", "ProfileBinding", "ProfileCallController", "Service
            "build_service_synthesizer",
            "auth_rule_lookup", "build_transport", "check_text_separation", "elevenlabs_key_loader", "exclusive_lock",
            "load_profile_settings", "main",
-           "native_bot", "origin_refusal", "plan_service", "read_text_settings", "resolve_home", "ring_gate",
-           "run_service", "speech_paths"]
+           "native_bot", "origin_refusal", "plan_service", "read_text_settings", "render_service_acks",
+           "resolve_acks_dir", "resolve_home", "ring_gate", "run_service", "speech_paths"]
 
 PLUGIN_NAME = "matrix-caller"
 #: The text gateway's nonsecret settings this controller needs, only to prove it stays separate from them. They are
@@ -333,6 +334,23 @@ def speech_paths(home: Path, settings: Settings) -> Mapping[str, Path]:
     return MappingProxyType(paths)
 
 
+def resolve_acks_dir(home: Path, settings: Settings) -> Path:
+    """Resolve ``settings.acks.dir`` strictly inside ``home`` (no absolute paths, traversal, or symlinks)."""
+    rel = settings.acks.dir
+    if not isinstance(rel, str) or not rel or rel.startswith(("/", "~")) or ".." in Path(rel).parts:
+        raise ConfigError("speech.acks.dir must be a relative directory path inside the profile home")
+    home_resolved = home.resolve()
+    cur = home_resolved
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ConfigError("speech.acks.dir must not be or traverse a symlink")
+    resolved = (home_resolved / rel).resolve()
+    if not resolved.is_relative_to(home_resolved) or resolved == home_resolved:
+        raise ConfigError("speech.acks.dir must stay inside the profile home")
+    return resolved
+
+
 @dataclass(frozen=True)
 class ServicePlan:
     """Everything the controller needs, validated offline (no network, no store writes)."""
@@ -386,6 +404,68 @@ def elevenlabs_key_loader(environ: Mapping[str, str], *,
     value = environ.get(ELEVENLABS_KEY_ENV)
     scoped = {ELEVENLABS_KEY_ENV: value} if isinstance(value, str) else {}
     return lambda: resolve_elevenlabs_key(environ=scoped, secret_getter=None)
+
+
+async def render_service_acks(
+    home: Path,
+    settings: Settings,
+    environ: Mapping[str, str],
+    *,
+    local_only: bool = False,
+    force: bool = False,
+    secret_getter: SecretGetter | None | Any = _HERMES_GETTER,
+    cloud_factory: Callable[[str, str], Any] | None = None,
+    local_factory: Callable[[Path], Any] | None = None,
+    failures_out: list[tuple[str, str]] | None = None,
+) -> list[tuple[str, float]]:
+    """Render fixed local acknowledgement, greeting, and hold clips to ``speech.acks.dir``.
+
+    By default (``force=False``) only missing clips are rendered; ``force=True`` re-renders all clips.
+    Uses ElevenLabs (``speech.voice_id``, the same streaming TTS client and secret route the controller
+    already uses) only when ``speech.provider`` is ``elevenlabs`` and a key is available, falling back to
+    local eSpeak otherwise; ``local_only=True`` (``--local``) forces eSpeak without looking up any secret."""
+    acks_dir = resolve_acks_dir(home, settings)
+    synth: Any = None
+    if not local_only and settings.speech.get("provider", "local") == "elevenlabs":
+        voice_id = settings.speech.get("voice_id", "")
+        if voice_id:
+            if not valid_voice_id(voice_id):
+                raise ConfigError("speech.voice_id must be a plain ElevenLabs voice id")
+            resolve_key = elevenlabs_key_loader(environ, secret_getter=secret_getter)
+            try:
+                key, _source = resolve_key()
+            except SpeechKeyError as exc:
+                logger.info("rtc_speech stage=render_acks outcome=local_fallback reason=%s", exc.reason)
+            else:
+                if cloud_factory is not None:
+                    synth = cloud_factory(key, voice_id)
+                else:
+                    from .speech.elevenlabs import ElevenLabsStreamTTS
+
+                    synth = ElevenLabsStreamTTS(key, voice_id)
+    if synth is None:
+        espeak_val = settings.speech.get("espeak_root", "")
+        home_resolved = home.resolve()
+        espeak_path = (
+            (home_resolved / espeak_val).resolve()
+            if isinstance(espeak_val, str) and espeak_val and not espeak_val.startswith("/")
+            else None
+        )
+        if (espeak_path is None or not espeak_path.is_relative_to(home_resolved)
+                or espeak_path == home_resolved or not espeak_path.is_dir()):
+            raise ConfigError("speech.espeak_root must name an existing directory inside the profile home")
+        if local_factory is not None:
+            synth = local_factory(espeak_path)
+        else:
+            from .speech.espeak_local import EspeakLocal
+
+            synth = EspeakLocal(espeak_path)
+    try:
+        return await render_ack_clips(
+            acks_dir, synth, phrases=RENDER_PHRASES, force=force, failures_out=failures_out
+        )
+    except AckPackError as exc:
+        raise ConfigError(str(exc)) from None
 
 
 def auth_rule_lookup(environ: Mapping[str, str], *,
@@ -1022,6 +1102,7 @@ def build_service_stt_factory(plan: ServicePlan, local_factory: Callable[[], Any
         stt_provider=plan.speech_stt_provider,
         key_loader=plan.speech_key_loader or _no_key,
         language_code=plan.speech_language_code or None,
+        vad_silence_threshold_secs=plan.settings.turns.vad_silence_threshold_secs,
     )
 
 
@@ -1045,6 +1126,7 @@ def build_service_realtime(plan: ServicePlan, local_synth: Any, local_stt_factor
     stt_factory = build_stt_factory(
         local_stt_factory, stt_provider=plan.speech_stt_provider, key_loader=plan.speech_key_loader or _no_key,
         language_code=plan.speech_language_code or None,
+        vad_silence_threshold_secs=plan.settings.turns.vad_silence_threshold_secs,
         wrap_primary=lambda primary: DecoupledRecognizer(primary, scope=scope))
     return scope, synth, stt_factory
 
@@ -1071,6 +1153,22 @@ async def run_service(plan: ServicePlan, store: CallStore) -> None:
     scope = None
     if realtime is not None:
         scope, synth, stt_factory = realtime
+    acks = None
+    if settings.acks.enabled:
+        try:
+            acks_dir = resolve_acks_dir(plan.binding.home, settings)
+        except ConfigError:
+            logger.warning("rtc_turns ack=disabled reason=bad_dir")
+        else:
+            acks = load_ack_pack(acks_dir)
+    greetings = None
+    if settings.greetings.enabled:
+        try:
+            greetings_dir = resolve_acks_dir(plan.binding.home, settings)
+        except ConfigError:
+            logger.warning("rtc_turns greeting=disabled reason=bad_dir")
+        else:
+            greetings = load_greeting_pack(greetings_dir)
     allow_oh = getattr(plan.verifier, "allow_oh", False) is True
     matrix, transport = await build_transport(plan, store)
     try:
@@ -1087,16 +1185,16 @@ async def run_service(plan: ServicePlan, store: CallStore) -> None:
             store=store, settings=settings, verifier=plan.verifier, transport=transport, prompts=prompts,
             digit_recognizer_factory=lambda: VoskDigitRecognizer(model, allow_oh=allow_oh),
             stt_factory=stt_factory, synth=synth, info=info,
-            bridge=HermesGatewayBridge(home=plan.binding.home), realtime=scope)
+            bridge=HermesGatewayBridge(home=plan.binding.home), realtime=scope, acks=acks, greetings=greetings)
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for signum in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(signum, stop.set)
         await controller.start()  # restart recovery first: no live state or claimed ring survives a restart
         logger.info("matrix-caller: controller ready (bot_first=%s, same_dm=%s, ring=%s, inbound=%s, auto_rooms=%s, "
-                    "skip_for_owner_calls=%s, realtime=%s)", plan.ring_first, plan.eligible is not None,
-                    settings.ring.enabled, watcher is not None, settings.auto_rooms,
-                    settings.skip_for_owner_calls, scope is not None)
+                    "skip_for_owner_calls=%s, realtime=%s, acks=%s, greetings=%s)", plan.ring_first,
+                    plan.eligible is not None, settings.ring.enabled, watcher is not None, settings.auto_rooms,
+                    settings.skip_for_owner_calls, scope is not None, acks is not None, greetings is not None)
         await controller.serve_forever(stop)
     finally:
         await transport.close()
@@ -1121,6 +1219,10 @@ def build_parser() -> argparse.ArgumentParser:
                             help="only after the owner's explicit approval for exactly this step")
     release = actions.add_parser("release-fence", help="operator override after checking the typed thread")
     release.add_argument("--session-id", required=True)
+    render_acks = actions.add_parser("render-acks",
+                                     help="render local acknowledgement, greeting, and hold clips once to speech.acks.dir")
+    render_acks.add_argument("--local", action="store_true", help="force local eSpeak NG instead of ElevenLabs")
+    render_acks.add_argument("--force", action="store_true", help="overwrite existing local WAV clip files")
     return parser
 
 
@@ -1152,6 +1254,20 @@ def main(argv: list[str] | None = None) -> int:
                 released = CallStore(binding.store_path).release_fence(session_id=args.session_id)
             print(f"Released {released} admission fence entries")
             return 0
+        if args.action == "render-acks":
+            failures: list[tuple[str, str]] = []
+            results = asyncio.run(
+                render_service_acks(
+                    binding.home, settings, environ,
+                    local_only=bool(args.local), force=bool(args.force),
+                    failures_out=failures,
+                )
+            )
+            for filename, duration_s in results:
+                print(f"{filename} {duration_s:.2f}s")
+            for filename, reason in failures:
+                print(f"{filename} FAILED ({reason})")
+            return 1 if failures else 0
         ring_first = bool(getattr(args, "ring_first", False)) or args.action == "authorize-ring"
         plan = plan_service(binding, settings, environ, read_text_settings(environ), ring_first=ring_first)
         if args.action == "check":

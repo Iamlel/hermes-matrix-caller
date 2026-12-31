@@ -36,12 +36,18 @@ class CallHandle:
         # ``None`` keeps the controller's window.
         self.answer_deadline: float | None = None
         self._ended = False
+        self.end_kind: str = ""
+        self.end_reason: str = ""
+        self.room_changed: bool = False
+        self.membership_end_reason: str = ""
 
     def emit(self, kind: str, detail: str = "") -> None:
         if self._ended:
             return
         if kind in ("ended", "declined", "missed", "failed"):
             self._ended = True
+            self.end_kind = kind
+            self.end_reason = detail
         self.events.put_nowait(CallEvent(kind, detail))
 
     @property

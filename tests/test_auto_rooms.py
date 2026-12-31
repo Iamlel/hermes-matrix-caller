@@ -1026,7 +1026,7 @@ async def test_broker_v4_refuses_unpinned_owner_device_and_wrong_bot_device(stub
         assert d_b.kind == "session_binding"
 
 
-# ── Fix 2 regression tests (M1, M2, M3, M4, L3) ──────────────────────────────────────────────────────────
+# ── Fix 2 regression tests  ──────────────────────────────────────────────────────────
 
 
 def test_l3_auto_rooms_requires_ring_inbound():
@@ -1150,7 +1150,7 @@ async def test_m1_disabled_and_unconfigured_assigned_rooms_never_admitted_and_en
         await sig.close()
 
     # 4) Broker v4 enforces pending-invite/knock refusal on unlisted auto rooms, while keeping base
-    #    behaviour for listed rooms in room.json (L5).
+    #    behaviour for listed rooms in room.json .
     env = BrokerV4Env(stubs, tmp_path / "broker_m1", listed_rooms=(room_a, room_b))
     env.build_state(room_a, owner_joins=[("PHONE", "$pa")], bot_join=True,
                     invited_members=(f"@third:{env.server}",))
@@ -1292,7 +1292,7 @@ async def test_m3_broker_unlisted_scan_cheap_policy_first_cap_isolation_and_no_g
     assert "!u01cap" in queried_rooms and "!u02cap" in queried_rooms
     assert "!u03cap" not in queried_rooms and "!u04cap" not in queried_rooms
 
-    # C) Global broker.lock is NOT held while reading unlisted-room state in exchange().
+    # C) Global broker.lock is NOT held while reading unlisted-room state in exchange.
     env_lock = BrokerV4Env(stubs, tmp_path / "m3_lock")
     monkeypatch.setattr(stubs.broker, "UNLISTED_STATE_TIMEOUT_S", 2.0)
     broker_lock = env_lock.make()
@@ -1482,7 +1482,7 @@ async def test_m4_watcher_raising_and_slow_unlisted_room_does_not_fail_listed_ro
         await sig.close()
 
 
-# ── Fix 4 regression tests (M5, L5, L7) ──────────────────────────────────────────────────────────────────
+# ── Fix 4 regression tests  ──────────────────────────────────────────────────────────────────
 
 
 async def test_m5_broker_live_unlisted_timeout_and_three_consecutive_misses(stubs, tmp_path, monkeypatch):

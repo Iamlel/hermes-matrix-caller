@@ -554,7 +554,7 @@ async def test_cloud_fallback_stt_mid_call_feed_exception_wakes_next_final_and_f
 
     with caplog.at_level(logging.DEBUG, logger="matrix_caller.speech.fallback"):
         await stt.start()
-        # next_final is already waiting on primary when feed() fails mid-call.
+        # next_final is already waiting on primary when feed fails mid-call.
         waiting = asyncio.create_task(stt.next_final())
         await asyncio.sleep(0.02)
         await stt.feed(b"\x03\x00" * 160)
